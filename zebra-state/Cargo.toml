@@ -34,6 +34,13 @@ proptest-impl = [
     "zebra-chain/proptest-impl"
 ]
 
+# Development-only synthetic Regtest state.
+mock-state = ["proptest-impl"]
+
+[[bin]]
+name = "mock-state"
+required-features = ["mock-state"]
+
 [dependencies]
 bincode = { workspace = true }
 chrono = { workspace = true }
