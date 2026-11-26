@@ -25,9 +25,12 @@ mod tests;
 
 pub use address::{
     balance::transparent_balance,
-    tx_id::transparent_tx_ids,
+    tx_id::transparent_tx_ids_with,
     utxo::{address_utxos, AddressUtxos},
 };
+
+#[cfg(test)]
+pub use address::tx_id::transparent_tx_ids;
 pub use block::{
     any_block, any_raw_transaction, any_transaction, any_utxo, block, block_and_size, block_header,
     block_info, mined_transaction, raw_block, spent_outputs_for_block,
