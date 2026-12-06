@@ -508,6 +508,126 @@ mod tests {
         }
     }
 
+    /// Reads address tx IDs through the retry loop, running `during_read` once inside the first
+    /// finalized read, between its two tip reads. Returns the result and the finalized read count.
+    fn read_with_commit_during_first_finalized_read(
+        finalized_state: &mut FinalizedState,
+        addr: transparent::Address,
+        during_read: impl FnOnce(&mut FinalizedState),
+    ) -> (
+        (
+            BTreeMap<TransactionLocation, transaction::Hash>,
+            Option<(Height, block::Hash)>,
+        ),
+        usize,
+    ) {
+        let db = finalized_state.db.clone();
+        let mut during_read = Some(during_read);
+        let mut reads = 0;
+
+        let result = transparent_tx_ids_with_finalized_read(
+            || None::<Arc<Chain>>,
+            |addresses, range, limit| {
+                reads += 1;
+                finalized_transparent_tx_ids_with(&db, || {
+                    if let Some(during_read) = during_read.take() {
+                        during_read(finalized_state);
+                    }
+                    db.partial_finalized_transparent_tx_ids(addresses, range, limit)
+                })
+            },
+            HashSet::from([addr]),
+            ADDRESS_HEIGHTS_FULL_RANGE,
+            None,
+        )
+        .expect("the retry should observe a consistent snapshot");
+
+        (result, reads)
+    }
+
+    #[test]
+    fn empty_to_populated_during_finalized_read_is_retried() {
+        let _init_guard = zebra_test::init();
+
+        let config = Config::ephemeral();
+        let mut finalized_state = FinalizedState::new_with_debug(&config, &Mainnet, true, false)
+            .expect("opening ephemeral state should succeed");
+        let genesis = mainnet_block(0);
+        let genesis_hash = genesis.hash();
+        let addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [1; 20]);
+
+        // The empty read transition is rejected directly.
+        let db = finalized_state.db.clone();
+        let error = finalized_transparent_tx_ids_with(&db, || {
+            finalized_state
+                .commit_finalized_direct(
+                    CheckpointVerifiedBlock::from(genesis.clone()).into(),
+                    None,
+                    "test",
+                )
+                .expect("genesis commit should succeed");
+            BTreeMap::new()
+        })
+        .map(|_| ())
+        .expect_err("an empty-to-populated transition during the read should fail");
+        assert!(error
+            .to_string()
+            .contains("transitioned between empty and populated"));
+
+        // Through the retry loop, the same transition succeeds on the second read.
+        let config = Config::ephemeral();
+        let mut finalized_state = FinalizedState::new_with_debug(&config, &Mainnet, true, false)
+            .expect("opening ephemeral state should succeed");
+        let ((tx_ids, tip), reads) =
+            read_with_commit_during_first_finalized_read(&mut finalized_state, addr, |state| {
+                state
+                    .commit_finalized_direct(
+                        CheckpointVerifiedBlock::from(genesis).into(),
+                        None,
+                        "test",
+                    )
+                    .expect("genesis commit should succeed");
+            });
+
+        assert_eq!(reads, 2);
+        assert!(tx_ids.is_empty());
+        assert_eq!(tip, Some((Height(0), genesis_hash)));
+    }
+
+    #[test]
+    fn tip_advancing_during_finalized_read_returns_matching_tx_ids_and_tip() {
+        let _init_guard = zebra_test::init();
+
+        let (mut finalized_state, _non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=2);
+
+        let block_3 = mainnet_block(3);
+        let block_3_hash = block_3.hash();
+        let block_3_txid = block_3.transactions[0].hash();
+        let addr = block_3.transactions[0].outputs()[1]
+            .address(&Mainnet)
+            .expect("coinbase output 1 should have an address");
+
+        let ((tx_ids, tip), reads) =
+            read_with_commit_during_first_finalized_read(&mut finalized_state, addr, |state| {
+                state
+                    .commit_finalized_direct(
+                        CheckpointVerifiedBlock::from(block_3).into(),
+                        None,
+                        "test",
+                    )
+                    .expect("block 3 commit should succeed");
+            });
+
+        // The first read straddled the commit and was rejected, so the retry saw the new tip.
+        assert_eq!(reads, 2);
+        assert_eq!(tip, Some((Height(3), block_3_hash)));
+        assert_eq!(tx_ids.len(), 3);
+        assert_eq!(tx_ids.values().last(), Some(&block_3_txid));
+        assert!(tx_ids.keys().all(|location| location.height <= Height(3)));
+    }
+
     #[test]
     fn empty_state_returns_none_tip() {
         let _init_guard = zebra_test::init();
