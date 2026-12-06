@@ -1,0 +1,73 @@
+name: Live Network Tests
+
+# Runs the `live` test tier, which needs public Zcash peers. A failure here never
+# blocks a merge, because the result depends on peers that Zebra doesn't control.
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - zebrad/tests/live/**
+      - .github/workflows/tests-live.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_LIB_BACKTRACE: 1
+  RUST_LOG: info
+  COLORBT_SHOW_HIDDEN: 1
+
+jobs:
+  live:
+    name: Live network tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: 1.100.0
+          cache-key: live-network-tests
+          cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-nextest
+      - uses: ./.github/actions/setup-zebra-build
+      # Use the lightwalletd release that the Docker test image uses.
+      - name: Install lightwalletd
+        run: |
+          container=$(docker create electriccoinco/lightwalletd:v0.5.3@sha256:123a165ae7f2707231b909c4e24f3173a9516eb0c9906f9517cddb4bf4e73fb1)
+          mkdir -p "$RUNNER_TEMP/bin"
+          docker cp "$container:/usr/local/bin/lightwalletd" "$RUNNER_TEMP/bin/lightwalletd"
+          docker rm "$container"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Run tests against public peers
+        run: cargo test-live --cargo-profile ci-test
+
+  failure-issue:
+    name: Open or update an issue for live network test failures
+    needs: [live]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: jayqi/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b #v1.2.0
+        with:
+          title-template: "{{refname}} live network tests failed: {{eventName}} in {{workflow}}"
+          label-name: ci-fail/live
+          always-create-new-issue: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}

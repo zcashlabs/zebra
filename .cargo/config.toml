@@ -20,3 +20,29 @@ incompatible-rust-versions = "fallback"
 [profile.profiling]
 inherits = "release"
 debug = true
+
+# One command per test tier. CI, forks, and the coverage check in
+# `.github/workflows/tests-unit.yml` run these, so a tier's profile, features,
+# and ignored-test selection live in one place. See
+# `docs/decisions/testing/0005-test-architecture-refactor.md`.
+[alias]
+# Unit and integration tests: everything that needs no outside network.
+test-integration = [
+    "nextest", "run", "--locked",
+    "--features", "default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints,filter-reload",
+]
+# Tests that need public Zcash peers, built with the release features.
+test-live = [
+    "nextest", "run", "--locked", "--profile", "live", "--run-ignored", "only",
+    "-p", "zebrad", "--test", "zebrad-tests",
+]
+# Tests that need a chain disk. Narrow them to one disk module with `-E`.
+# Selecting the `zebra-utils` test builds the `zebra-checkpoints` binary that
+# the checkpoint tests run. The `indexer` feature changes the state format, so
+# `has_spending_transaction_ids` runs only with `--features indexer` on an
+# indexer disk.
+test-e2e = [
+    "nextest", "run", "--locked", "--profile", "e2e", "--run-ignored", "only",
+    "-p", "zebrad", "-p", "zebra-utils", "--test", "zebrad-tests", "--test", "build_utils_for_zebrad_tests",
+    "--features", "default-release-binaries,lightwalletd-grpc-tests,zebra-checkpoints",
+]
