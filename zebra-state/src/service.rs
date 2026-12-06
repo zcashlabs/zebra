@@ -1322,6 +1322,22 @@ impl ReadStateService {
             .borrow_mapped(|non_finalized_state| non_finalized_state.best_chain().cloned())
     }
 
+    /// Answers a [`ReadRequest::AddressBalance`] for `addresses`, re-sampling the best chain on
+    /// each retry.
+    fn address_balance(
+        &self,
+        addresses: std::collections::HashSet<zebra_chain::transparent::Address>,
+    ) -> Result<ReadResponse, BoxError> {
+        let ((balance, received), tip) =
+            read::transparent_balance_with(|| self.latest_best_chain(), &self.db, addresses)?;
+
+        Ok(ReadResponse::AddressBalance {
+            balance,
+            received,
+            tip,
+        })
+    }
+
     /// Test-only access to the inner database.
     /// Can be used to modify the database without doing any consensus checks.
     #[cfg(any(test, feature = "proptest-impl"))]
@@ -2086,14 +2102,7 @@ impl Service<ReadRequest> for ReadStateService {
             }
 
             // For the get_address_balance RPC.
-            ReadRequest::AddressBalance(addresses) => {
-                read::transparent_balance_with(|| state.latest_best_chain(), &state.db, addresses)
-                    .map(|((balance, received), tip)| ReadResponse::AddressBalance {
-                        balance,
-                        received,
-                        tip,
-                    })
-            }
+            ReadRequest::AddressBalance(addresses) => state.address_balance(addresses),
 
             // For the get_address_tx_ids RPC.
             ReadRequest::TransactionIdsByAddresses {
