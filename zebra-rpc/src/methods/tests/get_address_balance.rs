@@ -1,6 +1,6 @@
 //! Tests for `getaddressbalance` `chainInfo` requests and responses.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tokio::task::JoinHandle;
 use tower::{buffer::Buffer, util::BoxService};
@@ -21,6 +21,7 @@ use zebra_test::mock_service::{MockService, PanicAssertion};
 use super::super::*;
 
 const TEST_ADDR: &str = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd";
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(2);
 const UNUSED_ADDR: &str = "t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak";
 
 type UnitMock<Req, Resp> = MockService<Req, Resp, PanicAssertion, BoxError>;
@@ -45,7 +46,7 @@ struct PopulatedFixture {
             zebra_state::Request,
         >,
         Buffer<zebra_state::ReadStateService, ReadRequest>,
-        zebra_state::LatestChainTip,
+        NoChainTip,
         MockAddressBookPeers,
         MockBlockVerifier,
         MockSyncStatus,
@@ -76,7 +77,7 @@ async fn populated_fixture() -> PopulatedFixture {
         .sum();
 
     let mempool = MockService::build().for_unit_tests();
-    let (state, read_state, tip, _) = zebra_state::populated_state(blocks, &Mainnet).await;
+    let (state, read_state, _tip, _) = zebra_state::populated_state(blocks, &Mainnet).await;
     let (_tx, rx) = tokio::sync::watch::channel(None);
     let (rpc, queue) = RpcImpl::new(
         Mainnet,
@@ -89,7 +90,8 @@ async fn populated_fixture() -> PopulatedFixture {
         Buffer::new(read_state, 1),
         MockService::build().for_unit_tests(),
         MockSyncStatus::default(),
-        tip,
+        // The RPC's own tip tracker is empty, so `chainInfo` must come from the balance read.
+        NoChainTip,
         MockAddressBookPeers::default(),
         rx,
         None,
@@ -216,22 +218,30 @@ async fn rpc_getaddressbalance_chain_info_validates_addresses_first() {
     let _init_guard = zebra_test::init();
     let (rpc, mut read_state, queue) = mock_read_state_rpc();
 
-    let invalid_err = rpc
-        .get_address_balance(
+    // A validation regression would send a state request that no one answers,
+    // so bound the calls to fail instead of hanging.
+    let invalid_err = tokio::time::timeout(
+        VALIDATION_TIMEOUT,
+        rpc.get_address_balance(
             GetAddressBalanceRequest::new(vec!["t1invalid".to_string()]).with_chain_info(true),
-        )
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await
+    .expect("invalid address should be rejected without a state request")
+    .unwrap_err();
     assert_eq!(
         invalid_err.code(),
         i32::from(server::error::LegacyCode::InvalidAddressOrKey)
     );
 
     let too_many = vec![TEST_ADDR.to_string(); MAX_REQUEST_ADDRESSES + 1];
-    let cap_err = rpc
-        .get_address_balance(GetAddressBalanceRequest::new(too_many).with_chain_info(true))
-        .await
-        .unwrap_err();
+    let cap_err = tokio::time::timeout(
+        VALIDATION_TIMEOUT,
+        rpc.get_address_balance(GetAddressBalanceRequest::new(too_many).with_chain_info(true)),
+    )
+    .await
+    .expect("too many addresses should be rejected without a state request")
+    .unwrap_err();
     assert_eq!(
         cap_err.code(),
         i32::from(server::error::LegacyCode::InvalidParameter)
