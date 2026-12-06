@@ -231,7 +231,7 @@ zebrad/tests/common/
 ```
 
 Entry points are the `#[tokio::test] #[ignore]` functions in
-`zebrad/tests/integration/zcashd_compat.rs` (all prefixed `zcashd_compat_`).
+`zebrad/tests/integration/zcashd.rs` (all prefixed `zcashd_compat_`).
 
 ## Adding a New Test
 
@@ -256,7 +256,7 @@ Entry points are the `#[tokio::test] #[ignore]` functions in
    }
    ```
 
-3. Add a corresponding entry point in `zebrad/tests/integration/zcashd_compat.rs`:
+3. Add a corresponding entry point in `zebrad/tests/integration/zcashd.rs`:
 
    ```rust
    #[tokio::test]

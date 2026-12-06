@@ -17,7 +17,7 @@ on:
       - zebrad/src/components/zcashd_compat/**
       - zebrad/tests/common/zcashd_compat.rs
       - zebrad/tests/common/zcashd_compat/**
-      - zebrad/tests/integration/zcashd_compat.rs
+      - zebrad/tests/integration/zcashd.rs
       - zebrad/zcashd-compat-manifest.json
       - make/zcashd-compat.mk
       - .config/nextest.toml

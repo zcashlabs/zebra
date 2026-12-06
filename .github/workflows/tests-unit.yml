@@ -122,7 +122,7 @@ jobs:
           fi
           exit "$status"
 
-      - name: Check exact Nextest selectors
+      - name: Check Nextest selectors and test tiers
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           python3 - <<'PY'
@@ -152,6 +152,34 @@ jobs:
           if missing:
               raise SystemExit("Exact Nextest selectors missing from the test inventory:\n" + "\n".join(missing))
           print(f"Checked {len(selectors)} exact Nextest selectors.")
+
+          # Every zebrad test must be in a tier. Tests in the tiers with their own
+          # profile must be ignored, and no other test may be, because those
+          # profiles run only ignored tests and the PR profile runs none.
+          # List zebrad's tests separately with `indexer`, so its gated tests are
+          # checked without rebuilding every crate that depends on zebra-state.
+          zebrad_inventory = json.loads(subprocess.check_output([
+              "cargo", "nextest", "list", "--profile", "ci", "--cargo-profile", "ci-test",
+              "--locked", "--features", os.environ["TEST_FEATURES"] + ",indexer",
+              "-p", "zebrad", "--test", "zebrad-tests", "--run-ignored=all",
+              "--ignore-default-filter", "--message-format", "json",
+          ]))
+          zebrad_tests = zebrad_inventory["rust-suites"]["zebrad::zebrad-tests"]["testcases"]
+          ignored_tiers = ("live::", "e2e::", "integration::zcashd::")
+          misplaced = sorted(
+              name
+              for name, case in zebrad_tests.items()
+              if not name.startswith(("integration::", *ignored_tiers))
+              or case["ignored"] != name.startswith(ignored_tiers)
+          )
+          if misplaced:
+              raise SystemExit(
+                  "zebrad tests outside a tier, or whose #[ignore] doesn't match their tier. "
+                  "Tests in live::, e2e::, and integration::zcashd:: must be ignored; "
+                  "other tests must not be:\n"
+                  + "\n".join(misplaced)
+              )
+          print(f"Checked the tiers of {len(zebrad_tests)} zebrad tests.")
           PY
 
       - name: Run zebra-state indexer tests
