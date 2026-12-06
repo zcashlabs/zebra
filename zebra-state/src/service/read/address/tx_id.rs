@@ -34,6 +34,15 @@ struct FinalizedTipBounds {
     end: (Height, block::Hash),
 }
 
+/// The result of a finalized address tx ID read.
+type FinalizedTxIdsResult = Result<
+    (
+        BTreeMap<TransactionLocation, transaction::Hash>,
+        Option<FinalizedTipBounds>,
+    ),
+    BoxError,
+>;
+
 /// Returns the transaction IDs that sent or received funds from the supplied [`transparent::Address`]es,
 /// within `query_height_range`, in chain order, at most `max_entries` of them, along with the
 /// tip `(height, hash)` of the chain snapshot that produced them (or `None` if the state is empty).
@@ -77,8 +86,41 @@ where
 /// non-finalized chain or finalized `db`, or `query_height_range` is outside both, returns an
 /// empty list with the snapshot tip.
 pub fn transparent_tx_ids_with<C>(
-    mut latest_chain: impl FnMut() -> Option<C>,
+    latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
+    addresses: HashSet<transparent::Address>,
+    query_height_range: RangeInclusive<Height>,
+    max_entries: Option<usize>,
+) -> Result<
+    (
+        BTreeMap<TransactionLocation, transaction::Hash>,
+        Option<(block::Height, block::Hash)>,
+    ),
+    BoxError,
+>
+where
+    C: AsRef<Chain>,
+{
+    transparent_tx_ids_with_finalized_read(
+        latest_chain,
+        |addresses, query_height_range, max_entries| {
+            finalized_transparent_tx_ids(db, addresses, query_height_range, max_entries)
+        },
+        addresses,
+        query_height_range,
+        max_entries,
+    )
+}
+
+/// The retry loop behind [`transparent_tx_ids_with`], with the finalized read as a parameter
+/// so tests can interleave state changes with it.
+fn transparent_tx_ids_with_finalized_read<C>(
+    mut latest_chain: impl FnMut() -> Option<C>,
+    mut finalized_read: impl FnMut(
+        &HashSet<transparent::Address>,
+        RangeInclusive<Height>,
+        Option<usize>,
+    ) -> FinalizedTxIdsResult,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
     max_entries: Option<usize>,
@@ -102,18 +144,14 @@ where
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
         let chain = latest_chain();
 
-        let (finalized_tx_ids, finalized_tip_bounds) = match finalized_transparent_tx_ids(
-            db,
-            &addresses,
-            query_height_range.clone(),
-            max_entries,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                tx_id_error = Some(Err(error));
-                continue;
-            }
-        };
+        let (finalized_tx_ids, finalized_tip_bounds) =
+            match finalized_read(&addresses, query_height_range.clone(), max_entries) {
+                Ok(result) => result,
+                Err(error) => {
+                    tx_id_error = Some(Err(error));
+                    continue;
+                }
+            };
 
         // Apply the non-finalized tx ID changes.
         let chain_tx_id_changes = chain_transparent_tx_id_changes(
@@ -149,13 +187,18 @@ fn finalized_transparent_tx_ids(
     addresses: &HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
     limit: Option<usize>,
-) -> Result<
-    (
-        BTreeMap<TransactionLocation, transaction::Hash>,
-        Option<FinalizedTipBounds>,
-    ),
-    BoxError,
-> {
+) -> FinalizedTxIdsResult {
+    finalized_transparent_tx_ids_with(db, || {
+        db.partial_finalized_transparent_tx_ids(addresses, query_height_range, limit)
+    })
+}
+
+/// Runs `read_tx_ids` between two finalized tip reads, and returns its transaction IDs with the
+/// observed tip bounds, so tests can commit blocks during the read.
+fn finalized_transparent_tx_ids_with(
+    db: &ZebraDb,
+    read_tx_ids: impl FnOnce() -> BTreeMap<TransactionLocation, transaction::Hash>,
+) -> FinalizedTxIdsResult {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying transaction IDs.
@@ -163,8 +206,7 @@ fn finalized_transparent_tx_ids(
     // Check if the finalized state changed while we were querying it.
     let start_finalized_tip = db.tip();
 
-    let finalized_tx_ids =
-        db.partial_finalized_transparent_tx_ids(addresses, query_height_range, limit);
+    let finalized_tx_ids = read_tx_ids();
 
     let end_finalized_tip = db.tip();
 
