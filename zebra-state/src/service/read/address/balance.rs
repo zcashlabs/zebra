@@ -66,27 +66,44 @@ where
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        let chain = latest_chain();
-
-        let (finalized_balance, finalized_tip) = match finalized_transparent_balance(db, &addresses)
-        {
-            Ok(result) => result,
-            Err(error) => {
-                balance_error = Some(Err(error));
-                continue;
-            }
-        };
-
-        match chain_transparent_balance_change(chain.as_ref(), &addresses, finalized_tip) {
-            Ok((chain_balance_change, tip)) => {
+        match transparent_balance_attempt(latest_chain(), db, &addresses) {
+            Ok((finalized_balance, chain_balance_change, tip)) => {
                 let balance = apply_balance_change(finalized_balance, chain_balance_change)?;
                 return Ok((balance, tip));
             }
-            Err(error) => balance_error = Some(Err(error)),
+            Err(error) => balance_error = Some(error),
         }
     }
 
-    balance_error.expect("unexpected missing error: attempts should set error or return")
+    Err(balance_error.expect("unexpected missing error: attempts should set error or return"))
+}
+
+/// Makes a single attempt at the finalized balance and the non-finalized balance change for
+/// `addresses`, using the sampled `chain`.
+///
+/// Fails if the finalized state changed during the query, or if `chain` does not match the
+/// finalized tip, so the caller can retry with a fresh snapshot.
+#[allow(clippy::type_complexity)]
+fn transparent_balance_attempt<C>(
+    chain: Option<C>,
+    db: &ZebraDb,
+    addresses: &HashSet<transparent::Address>,
+) -> Result<
+    (
+        (Amount<NonNegative>, u64),
+        (Amount<NegativeAllowed>, u64),
+        Option<(Height, block::Hash)>,
+    ),
+    BoxError,
+>
+where
+    C: AsRef<Chain>,
+{
+    let (finalized_balance, finalized_tip) = finalized_transparent_balance(db, addresses)?;
+    let (chain_balance_change, tip) =
+        chain_transparent_balance_change(chain, addresses, finalized_tip)?;
+
+    Ok((finalized_balance, chain_balance_change, tip))
 }
 
 /// Returns the total transparent balance for `addresses` in the finalized chain,
