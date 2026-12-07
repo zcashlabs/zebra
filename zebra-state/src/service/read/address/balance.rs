@@ -67,7 +67,7 @@ where
     transparent_balance_with_finalized_read(
         latest_chain,
         db,
-        |addresses| finalized_transparent_balance(db, addresses),
+        |addresses, start_tip| finalized_transparent_balance(db, addresses, start_tip),
         &addresses,
     )
 }
@@ -77,7 +77,10 @@ where
 fn transparent_balance_with_finalized_read<C>(
     mut latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
-    mut finalized_read: impl FnMut(&HashSet<transparent::Address>) -> FinalizedBalanceResult,
+    mut finalized_read: impl FnMut(
+        &HashSet<transparent::Address>,
+        Option<(Height, block::Hash)>,
+    ) -> FinalizedBalanceResult,
     addresses: &HashSet<transparent::Address>,
 ) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError>
 where
@@ -111,7 +114,10 @@ where
 fn transparent_balance_attempt<C>(
     chain: Option<C>,
     db: &ZebraDb,
-    finalized_read: &mut impl FnMut(&HashSet<transparent::Address>) -> FinalizedBalanceResult,
+    finalized_read: &mut impl FnMut(
+        &HashSet<transparent::Address>,
+        Option<(Height, block::Hash)>,
+    ) -> FinalizedBalanceResult,
     addresses: &HashSet<transparent::Address>,
 ) -> Result<
     (
@@ -124,16 +130,19 @@ fn transparent_balance_attempt<C>(
 where
     C: AsRef<Chain>,
 {
+    // Each attempt reads the finalized tip twice: here, before the lookups, and after them to
+    // detect commits during the read.
+    let start_tip = db.tip();
+
     // Reject a stale fork before the expensive per-address lookups. The finalized tip only
-    // advances, so a fork that conflicts with it now still conflicts after the read. The tip
-    // check after the read is still needed to detect commits during the read.
-    if let (Some(chain), Some(finalized_tip)) = (chain.as_ref(), db.tip()) {
-        if chain_conflicts_with_finalized_tip(chain.as_ref(), finalized_tip) {
+    // advances, so a fork that conflicts with it now still conflicts after the read.
+    if let (Some(chain), Some(start_tip)) = (chain.as_ref(), start_tip) {
+        if chain_conflicts_with_finalized_tip(chain.as_ref(), start_tip) {
             return Err(STALE_FORK_ERROR.into());
         }
     }
 
-    let (finalized_balance, finalized_tip) = finalized_read(addresses)?;
+    let (finalized_balance, finalized_tip) = finalized_read(addresses, start_tip)?;
     let (chain_balance_change, tip) =
         chain_transparent_balance_change(chain, addresses, finalized_tip)?;
 
@@ -147,14 +156,18 @@ where
 fn finalized_transparent_balance(
     db: &ZebraDb,
     addresses: &HashSet<transparent::Address>,
+    start_tip: Option<(Height, block::Hash)>,
 ) -> FinalizedBalanceResult {
-    finalized_transparent_balance_with(db, || db.partial_finalized_transparent_balance(addresses))
+    finalized_transparent_balance_with(db, start_tip, || {
+        db.partial_finalized_transparent_balance(addresses)
+    })
 }
 
-/// Runs `read_balance` between two finalized tip reads, and returns its balance with the
-/// observed tip, so tests can commit blocks during the read.
+/// Runs `read_balance` after the already-read `start_tip` and before a second finalized tip
+/// read, and returns its balance with the tip. Tests can commit blocks during the read.
 fn finalized_transparent_balance_with(
     db: &ZebraDb,
+    start_tip: Option<(Height, block::Hash)>,
     read_balance: impl FnOnce() -> (Amount<NonNegative>, u64),
 ) -> FinalizedBalanceResult {
     // # Correctness
@@ -162,7 +175,7 @@ fn finalized_transparent_balance_with(
     // The StateService can commit additional blocks while we are querying address balances.
 
     // Check if the finalized state changed while we were querying it.
-    let original_finalized_tip = db.tip();
+    let original_finalized_tip = start_tip;
 
     let finalized_balance = read_balance();
 
@@ -368,9 +381,9 @@ mod tests {
         let result = transparent_balance_with_finalized_read(
             || None::<Arc<Chain>>,
             &db,
-            |addresses| {
+            |addresses, start_tip| {
                 reads += 1;
-                finalized_transparent_balance_with(&db, || {
+                finalized_transparent_balance_with(&db, start_tip, || {
                     if let Some(during_read) = during_read.take() {
                         during_read(finalized_state);
                     }
@@ -405,7 +418,7 @@ mod tests {
         let mut finalized_state = FinalizedState::new_with_debug(&config, &Mainnet, true, false)
             .expect("opening ephemeral state should succeed");
         let db = finalized_state.db.clone();
-        let error = finalized_transparent_balance_with(&db, || {
+        let error = finalized_transparent_balance_with(&db, db.tip(), || {
             commit_genesis(&mut finalized_state);
             (Amount::zero(), 0)
         })
@@ -726,9 +739,9 @@ mod tests {
                 Some(stale_chain.clone())
             },
             &db,
-            |addresses| {
+            |addresses, start_tip| {
                 reads.fetch_add(1, Ordering::SeqCst);
-                finalized_transparent_balance(&db, addresses)
+                finalized_transparent_balance(&db, addresses, start_tip)
             },
             &addresses,
         )
@@ -752,9 +765,9 @@ mod tests {
                 }
             },
             &db,
-            |addresses| {
+            |addresses, start_tip| {
                 reads.fetch_add(1, Ordering::SeqCst);
-                finalized_transparent_balance(&db, addresses)
+                finalized_transparent_balance(&db, addresses, start_tip)
             },
             &addresses,
         )
