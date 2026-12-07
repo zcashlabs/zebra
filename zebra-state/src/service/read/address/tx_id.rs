@@ -103,8 +103,14 @@ where
 {
     transparent_tx_ids_with_finalized_read(
         latest_chain,
-        |addresses, query_height_range, max_entries| {
-            finalized_transparent_tx_ids(db, addresses, query_height_range, max_entries)
+        |addresses, query_height_range, max_entries, pin_to_start_tip| {
+            finalized_transparent_tx_ids(
+                db,
+                addresses,
+                query_height_range,
+                max_entries,
+                pin_to_start_tip,
+            )
         },
         addresses,
         query_height_range,
@@ -120,6 +126,7 @@ fn transparent_tx_ids_with_finalized_read<C>(
         &HashSet<transparent::Address>,
         RangeInclusive<Height>,
         Option<usize>,
+        bool,
     ) -> FinalizedTxIdsResult,
     addresses: HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
@@ -144,14 +151,22 @@ where
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
         let chain = latest_chain();
 
-        let (finalized_tx_ids, finalized_tip_bounds) =
-            match finalized_read(&addresses, query_height_range.clone(), max_entries) {
-                Ok(result) => result,
-                Err(error) => {
-                    tx_id_error = Some(Err(error));
-                    continue;
-                }
-            };
+        // Without a non-finalized chain, the finalized tip is the best tip, so the read can be
+        // pinned to it and doesn't depend on later finalized commits.
+        let pin_to_start_tip = chain.is_none();
+
+        let (finalized_tx_ids, finalized_tip_bounds) = match finalized_read(
+            &addresses,
+            query_height_range.clone(),
+            max_entries,
+            pin_to_start_tip,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                tx_id_error = Some(Err(error));
+                continue;
+            }
+        };
 
         // Apply the non-finalized tx ID changes.
         let chain_tx_id_changes = chain_transparent_tx_id_changes(
@@ -182,22 +197,34 @@ where
 /// and the finalized tip `(height, hash)` bounds observed before and after the query.
 ///
 /// If the addresses do not exist in the finalized `db`, returns an empty list.
+///
+/// If `pin_to_start_tip` is set, the read stops at the finalized tip observed before it started.
+/// See [`finalized_transparent_tx_ids_with`].
 fn finalized_transparent_tx_ids(
     db: &ZebraDb,
     addresses: &HashSet<transparent::Address>,
     query_height_range: RangeInclusive<Height>,
     limit: Option<usize>,
+    pin_to_start_tip: bool,
 ) -> FinalizedTxIdsResult {
-    finalized_transparent_tx_ids_with(db, || {
-        db.partial_finalized_transparent_tx_ids(addresses, query_height_range, limit)
+    finalized_transparent_tx_ids_with(db, query_height_range, pin_to_start_tip, |range| {
+        db.partial_finalized_transparent_tx_ids(addresses, range, limit)
     })
 }
 
 /// Runs `read_tx_ids` between two finalized tip reads, and returns its transaction IDs with the
 /// observed tip bounds, so tests can commit blocks during the read.
+///
+/// If `pin_to_start_tip` is set, `read_tx_ids` gets `query_height_range` clamped to the finalized
+/// tip observed before the read, and the returned bounds are that tip. Finalized blocks at or
+/// below a finalized tip never change, so the result matches that tip even if more blocks are
+/// finalized during the read. Callers set it when there is no non-finalized chain, which makes
+/// the finalized tip the best tip.
 fn finalized_transparent_tx_ids_with(
     db: &ZebraDb,
-    read_tx_ids: impl FnOnce() -> BTreeMap<TransactionLocation, transaction::Hash>,
+    query_height_range: RangeInclusive<Height>,
+    pin_to_start_tip: bool,
+    read_tx_ids: impl FnOnce(RangeInclusive<Height>) -> BTreeMap<TransactionLocation, transaction::Hash>,
 ) -> FinalizedTxIdsResult {
     // # Correctness
     //
@@ -206,11 +233,21 @@ fn finalized_transparent_tx_ids_with(
     // Check if the finalized state changed while we were querying it.
     let start_finalized_tip = db.tip();
 
-    let finalized_tx_ids = read_tx_ids();
+    let read_range = match start_finalized_tip {
+        Some((start_height, _)) if pin_to_start_tip => {
+            *query_height_range.start()..=(*query_height_range.end()).min(start_height)
+        }
+        _ => query_height_range,
+    };
+
+    let finalized_tx_ids = read_tx_ids(read_range);
 
     let end_finalized_tip = db.tip();
 
     let finalized_tip_bounds = match (start_finalized_tip, end_finalized_tip) {
+        (Some(start), Some(_)) if pin_to_start_tip => {
+            Some(FinalizedTipBounds { start, end: start })
+        }
         (Some(start), Some(end)) => Some(FinalizedTipBounds { start, end }),
         (None, None) => None,
         (None, Some(_)) | (Some(_), None) => {
@@ -508,41 +545,57 @@ mod tests {
         }
     }
 
-    /// Reads address tx IDs through the retry loop, running `during_read` once inside the first
-    /// finalized read, between its two tip reads. Returns the result and the finalized read count.
-    fn read_with_commit_during_first_finalized_read(
+    /// The result of an address tx ID read, and the number of finalized reads it took.
+    type ReadOutcome = (
+        Result<
+            (
+                BTreeMap<TransactionLocation, transaction::Hash>,
+                Option<(Height, block::Hash)>,
+            ),
+            BoxError,
+        >,
+        usize,
+    );
+
+    /// Reads address tx IDs through the retry loop with no non-finalized chain, running
+    /// `during_read` inside every finalized read, between its two tip reads, with the index of
+    /// that read.
+    fn read_with_commits_during_finalized_reads(
         finalized_state: &mut FinalizedState,
         addr: transparent::Address,
-        during_read: impl FnOnce(&mut FinalizedState),
-    ) -> (
-        (
-            BTreeMap<TransactionLocation, transaction::Hash>,
-            Option<(Height, block::Hash)>,
-        ),
-        usize,
-    ) {
+        mut during_read: impl FnMut(&mut FinalizedState, usize),
+    ) -> ReadOutcome {
         let db = finalized_state.db.clone();
-        let mut during_read = Some(during_read);
         let mut reads = 0;
 
         let result = transparent_tx_ids_with_finalized_read(
             || None::<Arc<Chain>>,
-            |addresses, range, limit| {
+            |addresses, range, limit, pin_to_start_tip| {
+                let read_index = reads;
                 reads += 1;
-                finalized_transparent_tx_ids_with(&db, || {
-                    if let Some(during_read) = during_read.take() {
-                        during_read(finalized_state);
-                    }
+                finalized_transparent_tx_ids_with(&db, range, pin_to_start_tip, |range| {
+                    during_read(finalized_state, read_index);
                     db.partial_finalized_transparent_tx_ids(addresses, range, limit)
                 })
             },
             HashSet::from([addr]),
             ADDRESS_HEIGHTS_FULL_RANGE,
             None,
-        )
-        .expect("the retry should observe a consistent snapshot");
+        );
 
         (result, reads)
+    }
+
+    fn coinbase_output_1_addr(block: &Block) -> transparent::Address {
+        block.transactions[0].outputs()[1]
+            .address(&Mainnet)
+            .expect("coinbase output 1 should have an address")
+    }
+
+    fn commit_block(state: &mut FinalizedState, block: Arc<Block>) {
+        state
+            .commit_finalized_direct(CheckpointVerifiedBlock::from(block).into(), None, "test")
+            .expect("finalized commit should succeed");
     }
 
     #[test]
@@ -556,38 +609,29 @@ mod tests {
         let genesis_hash = genesis.hash();
         let addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [1; 20]);
 
-        // The empty read transition is rejected directly.
+        // The empty read transition is rejected directly, even when pinned.
         let db = finalized_state.db.clone();
-        let error = finalized_transparent_tx_ids_with(&db, || {
-            finalized_state
-                .commit_finalized_direct(
-                    CheckpointVerifiedBlock::from(genesis.clone()).into(),
-                    None,
-                    "test",
-                )
-                .expect("genesis commit should succeed");
-            BTreeMap::new()
-        })
-        .map(|_| ())
-        .expect_err("an empty-to-populated transition during the read should fail");
+        let error =
+            finalized_transparent_tx_ids_with(&db, ADDRESS_HEIGHTS_FULL_RANGE, true, |_| {
+                commit_block(&mut finalized_state, genesis.clone());
+                BTreeMap::new()
+            })
+            .map(|_| ())
+            .expect_err("an empty-to-populated transition during the read should fail");
         assert!(error
             .to_string()
             .contains("transitioned between empty and populated"));
 
         // Through the retry loop, the same transition succeeds on the second read.
-        let config = Config::ephemeral();
         let mut finalized_state = FinalizedState::new_with_debug(&config, &Mainnet, true, false)
             .expect("opening ephemeral state should succeed");
-        let ((tx_ids, tip), reads) =
-            read_with_commit_during_first_finalized_read(&mut finalized_state, addr, |state| {
-                state
-                    .commit_finalized_direct(
-                        CheckpointVerifiedBlock::from(genesis).into(),
-                        None,
-                        "test",
-                    )
-                    .expect("genesis commit should succeed");
+        let (result, reads) =
+            read_with_commits_during_finalized_reads(&mut finalized_state, addr, |state, index| {
+                if index == 0 {
+                    commit_block(state, genesis.clone());
+                }
             });
+        let (tx_ids, tip) = result.expect("the retry should observe a consistent snapshot");
 
         assert_eq!(reads, 2);
         assert!(tx_ids.is_empty());
@@ -595,37 +639,31 @@ mod tests {
     }
 
     #[test]
-    fn tip_advancing_during_finalized_read_returns_matching_tx_ids_and_tip() {
+    fn tip_advancing_during_finalized_read_returns_tx_ids_matching_the_start_tip() {
         let _init_guard = zebra_test::init();
 
         let (mut finalized_state, _non_finalized_state, _genesis) =
             new_state_with_mainnet_genesis();
         commit_finalized_mainnet_blocks(&mut finalized_state, 1..=2);
 
+        let block_2_hash = mainnet_block(2).hash();
         let block_3 = mainnet_block(3);
-        let block_3_hash = block_3.hash();
         let block_3_txid = block_3.transactions[0].hash();
-        let addr = block_3.transactions[0].outputs()[1]
-            .address(&Mainnet)
-            .expect("coinbase output 1 should have an address");
+        let addr = coinbase_output_1_addr(&block_3);
 
-        let ((tx_ids, tip), reads) =
-            read_with_commit_during_first_finalized_read(&mut finalized_state, addr, |state| {
-                state
-                    .commit_finalized_direct(
-                        CheckpointVerifiedBlock::from(block_3).into(),
-                        None,
-                        "test",
-                    )
-                    .expect("block 3 commit should succeed");
+        let (result, reads) =
+            read_with_commits_during_finalized_reads(&mut finalized_state, addr, |state, _| {
+                commit_block(state, block_3.clone());
             });
+        let (tx_ids, tip) = result.expect("a pinned read should not need a retry");
 
-        // The first read straddled the commit and was rejected, so the retry saw the new tip.
-        assert_eq!(reads, 2);
-        assert_eq!(tip, Some((Height(3), block_3_hash)));
-        assert_eq!(tx_ids.len(), 3);
-        assert_eq!(tx_ids.values().last(), Some(&block_3_txid));
-        assert!(tx_ids.keys().all(|location| location.height <= Height(3)));
+        // The read is pinned to the tip it started at, so block 3 is neither in the result
+        // nor in the returned tip.
+        assert_eq!(reads, 1);
+        assert_eq!(tip, Some((Height(2), block_2_hash)));
+        assert_eq!(tx_ids.len(), 2);
+        assert!(!tx_ids.values().any(|tx_id| *tx_id == block_3_txid));
+        assert!(tx_ids.keys().all(|location| location.height <= Height(2)));
     }
 
     #[test]
