@@ -195,17 +195,23 @@ async fn rpc_getaddressbalance_chain_info_empty_state_errors() {
         )
         .await
     });
-    read_state
-        .expect_request_that(|req| matches!(req, ReadRequest::AddressBalance(_)))
-        .await
-        .respond(ReadResponse::AddressBalance {
-            balance: Amount::zero(),
-            received: 0,
-            tip: None,
-        });
+    // A handler that sends a second state request would leave it unanswered, so bound the
+    // mock wait and the RPC task to fail instead of hanging.
+    tokio::time::timeout(
+        VALIDATION_TIMEOUT,
+        read_state.expect_request_that(|req| matches!(req, ReadRequest::AddressBalance(_))),
+    )
+    .await
+    .expect("the RPC should send an AddressBalance request")
+    .respond(ReadResponse::AddressBalance {
+        balance: Amount::zero(),
+        received: 0,
+        tip: None,
+    });
 
-    let err = call
+    let err = tokio::time::timeout(VALIDATION_TIMEOUT, call)
         .await
+        .expect("the RPC should finish after one state request")
         .expect("task should not panic")
         .expect_err("empty snapshot tip with chainInfo=true must error");
     assert_eq!(err.code(), i32::from(server::error::LegacyCode::Misc));
