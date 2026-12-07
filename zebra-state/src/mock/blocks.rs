@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use zebra_chain::{
     block::{self, Block, ChainHistoryBlockTxAuthCommitmentHash},
-    parameters::{Network, NetworkUpgrade},
+    parameters::NetworkUpgrade,
     transaction::{LockTime, Transaction},
     transparent,
 };
@@ -23,7 +23,6 @@ pub(super) fn commit(state: &mut FinalizedState, block: Arc<Block>) -> Result<()
 
 /// Builds a child whose commitments are derived from the supplied finalized state.
 pub(super) fn child(
-    network: &Network,
     state: &FinalizedState,
     parent: &Block,
     coinbase: Vec<transparent::Output>,
@@ -36,7 +35,7 @@ pub(super) fn child(
         .expect("the mock chain is below the maximum height");
 
     let coinbase = Transaction::test_v5(
-        NetworkUpgrade::current(network, height),
+        NetworkUpgrade::current(&state.network(), height),
         vec![transparent::Input::Coinbase {
             height,
             data: vec![0],

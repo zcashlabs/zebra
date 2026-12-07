@@ -46,35 +46,8 @@ pub fn build(
     network: &Network,
     height: Height,
 ) -> Result<block::Hash, BoxError> {
-    // `zebrad` refuses to open a database whose tip is above half the on-disk maximum.
-    let max_height = Height(MAX_ON_DISK_HEIGHT.0 / 2);
-    if !(Height(COINBASE_MATURITY + SPEND_INTERVAL)..=max_height).contains(&height) {
-        return Err(format!(
-            "mock height must be between {} and {}",
-            COINBASE_MATURITY + SPEND_INTERVAL,
-            max_height.0
-        )
-        .into());
-    }
-    if !network.is_regtest()
-        || [NetworkUpgrade::Nu5, NetworkUpgrade::Nu6_3]
-            .into_iter()
-            .any(|upgrade| upgrade.activation_height(network) != Some(Height(1)))
-    {
-        return Err("mock state requires Regtest with NU5 and NU6.3 active at height 1".into());
-    }
-
-    fs::create_dir(&cache_dir)?;
-    let config = Config {
-        cache_dir,
-        ..Config::default()
-    };
-    let mut state = FinalizedState::new_with_debug(&config, network, true, false)?;
-    // The builder skips background format upgrades and writes the current version itself.
-    state
-        .db
-        .update_format_version_on_disk(&state_database_format_version_in_code())?;
-    state.db.mark_finished_format_upgrades();
+    check_parameters(network, height)?;
+    let mut state = open_state(cache_dir, network)?;
 
     let mut parent = block::genesis::regtest_genesis_block();
     commit(&mut state, parent.clone())?;
@@ -96,46 +69,15 @@ pub fn build(
                 .front()
                 .is_some_and(|(created, _)| block_height.0 - created >= COINBASE_MATURITY)
         {
-            let (created, outpoint) = mature_candidates
+            let mature = mature_candidates
                 .pop_front()
                 .expect("the first coinbase is mature");
-            transactions.push(Transaction::test_v5(
-                NetworkUpgrade::current(network, block_height),
-                vec![transparent::Input::PrevOut {
-                    outpoint,
-                    unlock_script: transparent::Script::new(&[]),
-                    sequence: u32::MAX,
-                }],
-                vec![
-                    transparent::Output {
-                        value: zats(COINBASE_VALUE + u64::from(created) - 1)?,
-                        lock_script: address.script(),
-                    },
-                    transparent::Output {
-                        value: zats(1)?,
-                        lock_script: transparent::Script::new(&[]),
-                    },
-                ],
-                LockTime::unlocked(),
-                block_height,
-            ));
+            transactions.push(spend(network, block_height, mature, &address)?);
         }
         if block_height == height {
-            // The test bundle has a dummy proof and exists only as local fixture data.
-            let tx = Transaction::test_v5(
-                NetworkUpgrade::current(network, block_height),
-                Vec::new(),
-                Vec::new(),
-                LockTime::unlocked(),
-                block_height,
-            );
-            transactions.push(
-                zebra_chain::transaction::arbitrary::shielded::insert_fake_orchard_shielded_data(
-                    tx,
-                ),
-            );
+            transactions.push(shielded(network, block_height));
         }
-        let block = child(network, &state, &parent, vec![coinbase], transactions);
+        let block = child(&state, &parent, vec![coinbase], transactions);
         mature_candidates.push_back((
             block_height.0,
             transparent::OutPoint {
@@ -150,6 +92,88 @@ pub fn build(
 
     set_shielded_value_pools(&state, height)?;
     Ok(parent.hash())
+}
+
+/// Rejects a network or height that the fixture cannot build or `zebrad` cannot open.
+fn check_parameters(network: &Network, height: Height) -> Result<(), BoxError> {
+    // `zebrad` refuses to open a database whose tip is above half the on-disk maximum.
+    let max_height = Height(MAX_ON_DISK_HEIGHT.0 / 2);
+    if !(Height(COINBASE_MATURITY + SPEND_INTERVAL)..=max_height).contains(&height) {
+        return Err(format!(
+            "mock height must be between {} and {}",
+            COINBASE_MATURITY + SPEND_INTERVAL,
+            max_height.0
+        )
+        .into());
+    }
+    if !network.is_regtest()
+        || [NetworkUpgrade::Nu5, NetworkUpgrade::Nu6_3]
+            .into_iter()
+            .any(|upgrade| upgrade.activation_height(network) != Some(Height(1)))
+    {
+        return Err("mock state requires Regtest with NU5 and NU6.3 active at height 1".into());
+    }
+    Ok(())
+}
+
+/// Creates an empty database in the new directory `cache_dir`.
+fn open_state(cache_dir: PathBuf, network: &Network) -> Result<FinalizedState, BoxError> {
+    fs::create_dir(&cache_dir)?;
+    let config = Config {
+        cache_dir,
+        ..Config::default()
+    };
+    let state = FinalizedState::new_with_debug(&config, network, true, false)?;
+    // The builder skips background format upgrades and writes the current version itself.
+    state
+        .db
+        .update_format_version_on_disk(&state_database_format_version_in_code())?;
+    state.db.mark_finished_format_upgrades();
+    Ok(state)
+}
+
+/// Spends a mature coinbase output, given as its creation height and outpoint, back to
+/// `address`, burning one zatoshi.
+fn spend(
+    network: &Network,
+    height: Height,
+    (created, outpoint): (u32, transparent::OutPoint),
+    address: &transparent::Address,
+) -> Result<Transaction, BoxError> {
+    Ok(Transaction::test_v5(
+        NetworkUpgrade::current(network, height),
+        vec![transparent::Input::PrevOut {
+            outpoint,
+            unlock_script: transparent::Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        vec![
+            transparent::Output {
+                value: zats(COINBASE_VALUE + u64::from(created) - 1)?,
+                lock_script: address.script(),
+            },
+            transparent::Output {
+                value: zats(1)?,
+                lock_script: transparent::Script::new(&[]),
+            },
+        ],
+        LockTime::unlocked(),
+        height,
+    ))
+}
+
+/// Builds a transaction with an Orchard bundle.
+///
+/// The bundle has a dummy proof and exists only as local fixture data.
+fn shielded(network: &Network, height: Height) -> Transaction {
+    let tx = Transaction::test_v5(
+        NetworkUpgrade::current(network, height),
+        Vec::new(),
+        Vec::new(),
+        LockTime::unlocked(),
+        height,
+    );
+    zebra_chain::transaction::arbitrary::shielded::insert_fake_orchard_shielded_data(tx)
 }
 
 fn zats(value: u64) -> Result<Amount<NonNegative>, BoxError> {
