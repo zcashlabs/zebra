@@ -329,6 +329,116 @@ mod tests {
         Arc::new(rival)
     }
 
+    /// Reads the balance through the retry loop, running `during_read` once inside the first
+    /// finalized read, between its two tip reads. Returns the result and the finalized read count.
+    fn read_with_commit_during_first_finalized_read(
+        finalized_state: &mut FinalizedState,
+        addr: transparent::Address,
+        during_read: impl FnOnce(&mut FinalizedState),
+    ) -> (
+        ((Amount<NonNegative>, u64), Option<(Height, block::Hash)>),
+        usize,
+    ) {
+        let db = finalized_state.db.clone();
+        let mut during_read = Some(during_read);
+        let mut reads = 0;
+
+        let result = transparent_balance_with_finalized_read(
+            || None::<Arc<Chain>>,
+            |addresses| {
+                reads += 1;
+                finalized_transparent_balance_with(&db, || {
+                    if let Some(during_read) = during_read.take() {
+                        during_read(finalized_state);
+                    }
+                    db.partial_finalized_transparent_balance(addresses)
+                })
+            },
+            &HashSet::from([addr]),
+        )
+        .expect("the retry should observe a consistent snapshot");
+
+        (result, reads)
+    }
+
+    #[test]
+    fn empty_to_populated_during_finalized_read_is_retried() {
+        let _init_guard = zebra_test::init();
+
+        let genesis = mainnet_block(0);
+        let genesis_hash = genesis.hash();
+        let addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [1; 20]);
+        let commit_genesis = |state: &mut FinalizedState| {
+            state
+                .commit_finalized_direct(
+                    CheckpointVerifiedBlock::from(genesis.clone()).into(),
+                    None,
+                    "test",
+                )
+                .expect("genesis commit should succeed");
+        };
+
+        let config = Config::ephemeral();
+        let mut finalized_state = FinalizedState::new_with_debug(&config, &Mainnet, true, false)
+            .expect("opening ephemeral state should succeed");
+        let db = finalized_state.db.clone();
+        let error = finalized_transparent_balance_with(&db, || {
+            commit_genesis(&mut finalized_state);
+            (Amount::zero(), 0)
+        })
+        .expect_err("an empty-to-populated transition during the read should fail");
+        assert!(error.to_string().contains("state was committing a block"));
+
+        let mut finalized_state = FinalizedState::new_with_debug(&config, &Mainnet, true, false)
+            .expect("opening ephemeral state should succeed");
+        let (((balance, received), tip), reads) = read_with_commit_during_first_finalized_read(
+            &mut finalized_state,
+            addr,
+            commit_genesis,
+        );
+
+        assert_eq!(reads, 2);
+        assert_eq!((balance, received), (Amount::zero(), 0));
+        assert_eq!(tip, Some((Height(0), genesis_hash)));
+    }
+
+    #[test]
+    fn tip_advancing_during_finalized_read_returns_matching_balance_and_tip() {
+        let _init_guard = zebra_test::init();
+
+        let (mut finalized_state, _non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=2);
+
+        let block_3 = mainnet_block(3);
+        let block_3_hash = block_3.hash();
+        let addr = coinbase_output_1_addr(&block_3);
+        let expected: u64 = (1..=3)
+            .map(|height| {
+                let block = mainnet_block(height);
+                assert_eq!(coinbase_output_1_addr(&block), addr);
+                u64::from(block.transactions[0].outputs()[1].value)
+            })
+            .sum();
+
+        let (((balance, received), tip), reads) =
+            read_with_commit_during_first_finalized_read(&mut finalized_state, addr, |state| {
+                state
+                    .commit_finalized_direct(
+                        CheckpointVerifiedBlock::from(block_3).into(),
+                        None,
+                        "test",
+                    )
+                    .expect("block 3 commit should succeed");
+            });
+
+        // The first read straddled the commit and was rejected, so the retry saw the new tip.
+        assert_eq!(reads, 2);
+        assert_eq!(tip, Some((Height(3), block_3_hash)));
+        assert_eq!(u64::from(balance), expected);
+        assert_eq!(received, expected);
+    }
+
     #[test]
     fn empty_state_returns_none_tip() {
         let _init_guard = zebra_test::init();
