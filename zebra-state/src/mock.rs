@@ -46,11 +46,13 @@ pub fn build(
     network: &Network,
     height: Height,
 ) -> Result<block::Hash, BoxError> {
-    if !(Height(COINBASE_MATURITY + SPEND_INTERVAL)..=MAX_ON_DISK_HEIGHT).contains(&height) {
+    // `zebrad` refuses to open a database whose tip is above half the on-disk maximum.
+    let max_height = Height(MAX_ON_DISK_HEIGHT.0 / 2);
+    if !(Height(COINBASE_MATURITY + SPEND_INTERVAL)..=max_height).contains(&height) {
         return Err(format!(
             "mock height must be between {} and {}",
             COINBASE_MATURITY + SPEND_INTERVAL,
-            MAX_ON_DISK_HEIGHT.0
+            max_height.0
         )
         .into());
     }
@@ -316,4 +318,38 @@ fn orchard_tree(seeds: &[u8]) -> orchard::tree::NoteCommitmentTree {
             .expect("the mock Orchard tree starts empty");
     }
     tree
+}
+
+#[cfg(test)]
+mod tests {
+    use zebra_chain::parameters::testnet::ConfiguredActivationHeights;
+
+    use super::*;
+
+    /// `zebrad` can't reopen a database above half the on-disk maximum, so the builder rejects
+    /// those heights before it creates anything.
+    #[test]
+    fn rejects_heights_zebrad_cannot_reopen() {
+        let _init_guard = zebra_test::init();
+
+        let network = Network::new_regtest(
+            ConfiguredActivationHeights {
+                nu5: Some(1),
+                nu6_3: Some(1),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let dir = tempfile::tempdir().expect("a temporary directory can be created");
+        let cache_dir = dir.path().join("state");
+
+        let result = build(
+            cache_dir.clone(),
+            &network,
+            Height(MAX_ON_DISK_HEIGHT.0 / 2 + 1),
+        );
+
+        assert!(result.is_err());
+        assert!(!cache_dir.exists());
+    }
 }
