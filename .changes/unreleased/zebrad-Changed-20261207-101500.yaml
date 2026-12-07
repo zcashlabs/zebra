@@ -1,0 +1,4 @@
+project: zebrad
+kind: Changed
+body: '`getaddressbalance` now rejects a balance read that mixes a stale non-finalized fork with the finalized state, instead of returning the mixed result. If the best chain keeps switching forks during a request, the RPC can return a transient error, and clients should retry.'
+time: 2026-12-07T10:15:00.000000000Z
