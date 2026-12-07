@@ -26,6 +26,11 @@ use crate::{
     BoxError,
 };
 
+/// The result of a finalized address balance read: the balance, and the finalized tip it
+/// was read at.
+type FinalizedBalanceResult =
+    Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError>;
+
 /// Returns the total transparent balance and received balance for the supplied
 /// [`transparent::Address`]es, along with the tip `(height, hash)` of the chain snapshot
 /// that produced them (or `None` if the state is empty).
@@ -52,9 +57,26 @@ where
 /// or fork switch observe the updated best chain. If the addresses do not exist in the
 /// non-finalized chain or finalized `db`, returns zero with the snapshot tip.
 pub fn transparent_balance_with<C>(
-    mut latest_chain: impl FnMut() -> Option<C>,
+    latest_chain: impl FnMut() -> Option<C>,
     db: &ZebraDb,
     addresses: HashSet<transparent::Address>,
+) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError>
+where
+    C: AsRef<Chain>,
+{
+    transparent_balance_with_finalized_read(
+        latest_chain,
+        |addresses| finalized_transparent_balance(db, addresses),
+        &addresses,
+    )
+}
+
+/// The retry loop behind [`transparent_balance_with`], with the finalized read as a parameter
+/// so tests can interleave state changes with it.
+fn transparent_balance_with_finalized_read<C>(
+    mut latest_chain: impl FnMut() -> Option<C>,
+    mut finalized_read: impl FnMut(&HashSet<transparent::Address>) -> FinalizedBalanceResult,
+    addresses: &HashSet<transparent::Address>,
 ) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError>
 where
     C: AsRef<Chain>,
@@ -66,7 +88,7 @@ where
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        match transparent_balance_attempt(latest_chain(), db, &addresses) {
+        match transparent_balance_attempt(latest_chain(), &mut finalized_read, addresses) {
             Ok((finalized_balance, chain_balance_change, tip)) => {
                 let balance = apply_balance_change(finalized_balance, chain_balance_change)?;
                 return Ok((balance, tip));
@@ -86,7 +108,7 @@ where
 #[allow(clippy::type_complexity)]
 fn transparent_balance_attempt<C>(
     chain: Option<C>,
-    db: &ZebraDb,
+    finalized_read: &mut impl FnMut(&HashSet<transparent::Address>) -> FinalizedBalanceResult,
     addresses: &HashSet<transparent::Address>,
 ) -> Result<
     (
@@ -99,7 +121,7 @@ fn transparent_balance_attempt<C>(
 where
     C: AsRef<Chain>,
 {
-    let (finalized_balance, finalized_tip) = finalized_transparent_balance(db, addresses)?;
+    let (finalized_balance, finalized_tip) = finalized_read(addresses)?;
     let (chain_balance_change, tip) =
         chain_transparent_balance_change(chain, addresses, finalized_tip)?;
 
@@ -113,7 +135,16 @@ where
 fn finalized_transparent_balance(
     db: &ZebraDb,
     addresses: &HashSet<transparent::Address>,
-) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError> {
+) -> FinalizedBalanceResult {
+    finalized_transparent_balance_with(db, || db.partial_finalized_transparent_balance(addresses))
+}
+
+/// Runs `read_balance` between two finalized tip reads, and returns its balance with the
+/// observed tip, so tests can commit blocks during the read.
+fn finalized_transparent_balance_with(
+    db: &ZebraDb,
+    read_balance: impl FnOnce() -> (Amount<NonNegative>, u64),
+) -> FinalizedBalanceResult {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying address balances.
@@ -121,7 +152,7 @@ fn finalized_transparent_balance(
     // Check if the finalized state changed while we were querying it.
     let original_finalized_tip = db.tip();
 
-    let finalized_balance = db.partial_finalized_transparent_balance(addresses);
+    let finalized_balance = read_balance();
 
     let finalized_tip = db.tip();
 
