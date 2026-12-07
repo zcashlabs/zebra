@@ -66,6 +66,7 @@ where
 {
     transparent_balance_with_finalized_read(
         latest_chain,
+        db,
         |addresses| finalized_transparent_balance(db, addresses),
         &addresses,
     )
@@ -75,6 +76,7 @@ where
 /// so tests can interleave state changes with it.
 fn transparent_balance_with_finalized_read<C>(
     mut latest_chain: impl FnMut() -> Option<C>,
+    db: &ZebraDb,
     mut finalized_read: impl FnMut(&HashSet<transparent::Address>) -> FinalizedBalanceResult,
     addresses: &HashSet<transparent::Address>,
 ) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError>
@@ -88,7 +90,7 @@ where
     //
     // TODO: refactor this into a generic retry(finalized_closure, process_and_check_closure) fn
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        match transparent_balance_attempt(latest_chain(), &mut finalized_read, addresses) {
+        match transparent_balance_attempt(latest_chain(), db, &mut finalized_read, addresses) {
             Ok((finalized_balance, chain_balance_change, tip)) => {
                 let balance = apply_balance_change(finalized_balance, chain_balance_change)?;
                 return Ok((balance, tip));
@@ -108,6 +110,7 @@ where
 #[allow(clippy::type_complexity)]
 fn transparent_balance_attempt<C>(
     chain: Option<C>,
+    db: &ZebraDb,
     finalized_read: &mut impl FnMut(&HashSet<transparent::Address>) -> FinalizedBalanceResult,
     addresses: &HashSet<transparent::Address>,
 ) -> Result<
@@ -121,6 +124,15 @@ fn transparent_balance_attempt<C>(
 where
     C: AsRef<Chain>,
 {
+    // Reject a stale fork before the expensive per-address lookups. The finalized tip only
+    // advances, so a fork that conflicts with it now still conflicts after the read. The tip
+    // check after the read is still needed to detect commits during the read.
+    if let (Some(chain), Some(finalized_tip)) = (chain.as_ref(), db.tip()) {
+        if chain_conflicts_with_finalized_tip(chain.as_ref(), finalized_tip) {
+            return Err(STALE_FORK_ERROR.into());
+        }
+    }
+
     let (finalized_balance, finalized_tip) = finalized_read(addresses)?;
     let (chain_balance_change, tip) =
         chain_transparent_balance_change(chain, addresses, finalized_tip)?;
@@ -162,6 +174,18 @@ fn finalized_transparent_balance_with(
     }
 
     Ok((finalized_balance, finalized_tip))
+}
+
+const STALE_FORK_ERROR: &str =
+    "unable to get balance: non-finalized chain does not match finalized tip";
+
+/// Returns `true` if `chain` has blocks above `finalized_tip` that are not on its fork.
+///
+/// A chain that is entirely at or below `finalized_tip` has nothing left to apply, so it doesn't
+/// conflict.
+fn chain_conflicts_with_finalized_tip(chain: &Chain, finalized_tip: (Height, block::Hash)) -> bool {
+    chain.non_finalized_tip().0 > finalized_tip.0
+        && !chain_matches_finalized_tip(chain, finalized_tip)
 }
 
 /// Returns `true` if `chain` extends `finalized_tip` on the same fork.
@@ -232,9 +256,7 @@ where
     }
 
     if !chain_matches_finalized_tip(chain, finalized_tip) {
-        return Err(
-            "unable to get balance: non-finalized chain does not match finalized tip".into(),
-        );
+        return Err(STALE_FORK_ERROR.into());
     }
 
     // Correctness: the finalized balance already includes the blocks below the required root,
@@ -345,6 +367,7 @@ mod tests {
 
         let result = transparent_balance_with_finalized_read(
             || None::<Arc<Chain>>,
+            &db,
             |addresses| {
                 reads += 1;
                 finalized_transparent_balance_with(&db, || {
@@ -654,6 +677,90 @@ mod tests {
         assert_eq!(tip, Some((Height(7), rival_7_hash)));
         assert_eq!(u64::from(balance), rival_6_val + rival_7_val);
         assert_eq!(received, rival_6_val + rival_7_val);
+    }
+
+    #[test]
+    fn stale_fork_is_rejected_before_the_finalized_read() {
+        let _init_guard = zebra_test::init();
+
+        let (mut finalized_state, mut non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=5);
+        let block_6 = mainnet_block(6);
+        let block_7 = mainnet_block(7);
+        non_finalized_state
+            .commit_new_chain(block_6.clone().prepare(), &finalized_state.db)
+            .expect("block 6 commit should succeed");
+        non_finalized_state
+            .commit_block(block_7.clone().prepare(), &finalized_state.db)
+            .expect("block 7 commit should succeed");
+        let stale_chain = non_finalized_state
+            .best_chain()
+            .expect("stale chain should exist");
+
+        let rival_addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [9; 20]);
+        let rival_6 = make_rival_block(&block_6, rival_addr, None);
+        let rival_6_hash = rival_6.hash();
+        finalized_state
+            .commit_finalized_direct(CheckpointVerifiedBlock::from(rival_6).into(), None, "test")
+            .expect("rival block 6 commit should succeed");
+
+        let rival_7 = make_rival_block(&block_7, rival_addr, Some(rival_6_hash));
+        let mut rival_non_finalized = NonFinalizedState::new(&Mainnet);
+        rival_non_finalized
+            .commit_new_chain(rival_7.prepare(), &finalized_state.db)
+            .expect("rival block 7 commit should succeed");
+        let valid_chain = rival_non_finalized
+            .best_chain()
+            .expect("valid chain should exist");
+
+        let db = finalized_state.db.clone();
+        let addresses = HashSet::from([rival_addr]);
+
+        // A fork that is stale on every attempt never reaches the finalized read.
+        let attempts = AtomicUsize::new(0);
+        let reads = AtomicUsize::new(0);
+        let error = transparent_balance_with_finalized_read(
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Some(stale_chain.clone())
+            },
+            &db,
+            |addresses| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                finalized_transparent_balance(&db, addresses)
+            },
+            &addresses,
+        )
+        .expect_err("a stale fork on every attempt must fail");
+        assert!(error.to_string().contains("does not match finalized tip"));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            FINALIZED_STATE_QUERY_RETRIES + 1
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // After a stale fork, the retry with a valid chain reads the finalized state once.
+        let attempts = AtomicUsize::new(0);
+        let reads = AtomicUsize::new(0);
+        transparent_balance_with_finalized_read(
+            || {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(stale_chain.clone())
+                } else {
+                    Some(valid_chain.clone())
+                }
+            },
+            &db,
+            |addresses| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                finalized_transparent_balance(&db, addresses)
+            },
+            &addresses,
+        )
+        .expect("the valid chain should succeed on retry");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[test]
