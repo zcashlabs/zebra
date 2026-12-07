@@ -1328,8 +1328,18 @@ impl ReadStateService {
         &self,
         addresses: std::collections::HashSet<zebra_chain::transparent::Address>,
     ) -> Result<ReadResponse, BoxError> {
+        self.address_balance_with(addresses, Self::latest_best_chain)
+    }
+
+    /// Answers a [`ReadRequest::AddressBalance`] for `addresses`, sampling the best chain with
+    /// `sample_chain` on each attempt, so tests can publish a chain between attempts.
+    fn address_balance_with(
+        &self,
+        addresses: std::collections::HashSet<zebra_chain::transparent::Address>,
+        mut sample_chain: impl FnMut(&Self) -> Option<Arc<Chain>>,
+    ) -> Result<ReadResponse, BoxError> {
         let ((balance, received), tip) =
-            read::transparent_balance_with(|| self.latest_best_chain(), &self.db, addresses)?;
+            read::transparent_balance_with(|| sample_chain(self), &self.db, addresses)?;
 
         Ok(ReadResponse::AddressBalance {
             balance,
