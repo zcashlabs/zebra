@@ -84,6 +84,7 @@ jobs:
       JUNIT_REPORT: target/nextest/ci/junit.xml
       JUNIT_UNIT_REPORT: target/nextest/ci/junit-unit.xml
       JUNIT_INDEXER_REPORT: target/nextest/ci/junit-indexer.xml
+      JUNIT_LIGHTWALLETD_REPORT: target/nextest/ci/junit-lightwalletd.xml
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
@@ -187,7 +188,7 @@ jobs:
           # Every zebrad test must be in a tier. Tests in the tiers with their own
           # profile must be ignored, and no other test may be, because those
           # profiles run only ignored tests and the PR profile runs none.
-          ignored_tiers = ("live::", "e2e::", "integration::zcashd::")
+          ignored_tiers = ("live::", "e2e::", "integration::zcashd::", "integration::lightwalletd::")
           misplaced = sorted(
               name
               for name, case in zebrad_tests.items()
@@ -197,7 +198,7 @@ jobs:
           if misplaced:
               raise SystemExit(
                   "zebrad tests outside a tier, or whose #[ignore] doesn't match their tier. "
-                  "Tests in live::, e2e::, and integration::zcashd:: must be ignored; "
+                  "Tests in live::, e2e::, integration::zcashd::, and integration::lightwalletd:: must be ignored; "
                   "other tests must not be:\n"
                   + "\n".join(misplaced)
               )
@@ -206,21 +207,60 @@ jobs:
           # zcashd tests run under the zcashd-compat profiles instead.
           selected = {
               "integration::": names(tier_list("test-integration", "--profile", "ci")),
+              "integration::lightwalletd::": names(tier_list(
+                  "test-integration", "--profile", "ci", "--run-ignored", "only",
+                  "-E", "test(/^integration::lightwalletd::/)",
+              )),
               "live::": names(tier_list("test-live")),
               # The indexer test needs an indexer disk, so it runs with `--features indexer`.
               "e2e::": names(tier_list("test-e2e", "--features", "indexer")),
           }
+          # A test belongs to the longest tier prefix it matches.
           unselected = sorted(
               name
               for name in zebrad_tests
               if not name.startswith("integration::zcashd::")
-              for tier, tests in selected.items()
-              if name.startswith(tier) and ("zebrad::zebrad-tests", name) not in tests
+              and (tier := max((t for t in selected if name.startswith(t)), key=len, default=None))
+              and ("zebrad::zebrad-tests", name) not in selected[tier]
           )
           if unselected:
               raise SystemExit("zebrad tests that their tier's command doesn't run:\n" + "\n".join(unselected))
           print(f"Checked the tiers of {len(zebrad_tests)} zebrad tests.")
           PY
+
+      # Use the lightwalletd release that the Docker test image uses. The cache keeps this
+      # required check off Docker Hub's anonymous pull limit.
+      - name: Restore lightwalletd
+        id: lightwalletd-cache
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae #v5.0.5
+        with:
+          path: ${{ runner.temp }}/lightwalletd
+          key: lightwalletd-v0.5.3-123a165ae7f2707231b909c4e24f3173a9516eb0c9906f9517cddb4bf4e73fb1
+      - name: Install lightwalletd
+        id: lightwalletd
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          CACHE_HIT: ${{ steps.lightwalletd-cache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != "true" ]; then
+            container=$(docker create electriccoinco/lightwalletd:v0.5.3@sha256:123a165ae7f2707231b909c4e24f3173a9516eb0c9906f9517cddb4bf4e73fb1)
+            mkdir -p "$RUNNER_TEMP/lightwalletd"
+            docker cp "$container:/usr/local/bin/lightwalletd" "$RUNNER_TEMP/lightwalletd/lightwalletd"
+            docker rm "$container"
+          fi
+          echo "$RUNNER_TEMP/lightwalletd" >> "$GITHUB_PATH"
+
+      - name: Run lightwalletd tests
+        if: ${{ !cancelled() && steps.lightwalletd.outcome == 'success' }}
+        run: |
+          rm -f "$JUNIT_REPORT" "$JUNIT_LIGHTWALLETD_REPORT"
+          status=0
+          cargo test-integration --profile ci --cargo-profile ci-test --run-ignored only -E 'test(/^integration::lightwalletd::/)' || status=$?
+          if [ -f "$JUNIT_REPORT" ]; then
+            mv "$JUNIT_REPORT" "$JUNIT_LIGHTWALLETD_REPORT"
+          fi
+          exit "$status"
 
       - name: Run zebra-state indexer tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -244,6 +284,7 @@ jobs:
 
           reports = [
               ("unit", os.environ["JUNIT_UNIT_REPORT"]),
+              ("lightwalletd", os.environ["JUNIT_LIGHTWALLETD_REPORT"]),
               ("indexer", os.environ["JUNIT_INDEXER_REPORT"]),
           ]
           found_reports = 0

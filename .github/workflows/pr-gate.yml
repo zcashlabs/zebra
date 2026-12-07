@@ -41,7 +41,7 @@ env:
   # Every zc job shares these, because a cache entry is only valid for one zc release and one
   # feature policy. Bump the key prefix with the zc pin: a saved key can never be refreshed.
   ZC_CACHE_KEY_PREFIX: zc-cache-v0.8.1
-  ZC_FEATURES: exclude:proptest-impl,fuzzing,bench
+  ZC_FEATURES: exclude:proptest-impl,mock-state,fuzzing,bench
 
 jobs:
   changes:

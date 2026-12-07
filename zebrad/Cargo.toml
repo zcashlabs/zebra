@@ -309,7 +309,7 @@ proptest-derive = { workspace = true }
 zebra-chain = { path = "../zebra-chain", features = ["proptest-impl", "json-conversion"] }
 zebra-consensus = { path = "../zebra-consensus", features = ["proptest-impl"] }
 zebra-network = { path = "../zebra-network", features = ["proptest-impl"] }
-zebra-state = { path = "../zebra-state", features = ["proptest-impl"] }
+zebra-state = { path = "../zebra-state", features = ["proptest-impl", "mock-state"] }
 zebra-node-services = { path = "../zebra-node-services", features = ["rpc-client"] }
 
 zebra-test = { path = "../zebra-test" }

@@ -25,6 +25,7 @@ Because the tier did not say what a test needs, each CI workflow listed its test
 - **Any runner works.** Tests that need a synced chain run on GCP virtual machines today, and are moving to Kubernetes Jobs. A fork must be able to run every test that needs no synced chain without cloud credentials.
 - **PRs stay fast.** PR CI must not depend on public peers or on a synced chain.
 - **Real-network tests stay real.** Regtest cannot replace tests whose subject is the real Zcash network: checkpoint sync, sync past the mandatory checkpoint, full sync, checkpoint generation, and the live peer handshake.
+- **Chain data that a real sync wrote stays on a chain disk.** A Regtest fixture replaces a chain disk only when the test checks how processes work together, such as the lightwalletd wallet gRPC test. Tests that read what a real sync wrote, such as the spending index, keep their chain disk. The crate tests already check the same logic on synthetic blocks.
 - **Go lightwalletd stays supported.** Its tests keep running.
 
 ## Considered Options
@@ -77,7 +78,7 @@ Inside a tier, modules name the subject, such as `p2p`, `rpc`, `sync`, or `datab
 
 Property, vector, and snapshot tests are testing techniques, not tiers. They stay as file names such as `prop.rs` and `vectors.rs`.
 
-Some `integration` tests need another program: zcashd or Go lightwalletd. These tests live in `integration::zcashd` and `integration::lightwalletd`. Each of these modules gets its own CI job, because the job must install the program. The jobs run weekly, and on PRs that change those tests.
+Some `integration` tests need another program: zcashd or Go lightwalletd. These tests live in `integration::zcashd` and `integration::lightwalletd`, and are ignored with a reason. The `integration::zcashd` tests get their own CI job, which runs weekly and on PRs that change those tests. The `integration::lightwalletd` tests run on every PR, in the same job as the other `integration` tests, after it installs lightwalletd.
 
 A `live` test must finish within 10 minutes. A `live` test failure never blocks a merge, because the result depends on peers that Zebra does not control. When a local setup can check the same behavior, move the test to `integration`.
 
@@ -96,8 +97,8 @@ Modules are grouped by network, then named after the chain disk:
 | `e2e::mainnet::build::tip` | Builder | `sync_full` |
 | `e2e::mainnet::build::lwd_cache` | Builder | `lwd_sync_full`, which starts from the `tip` disk with an empty lightwalletd cache |
 | `e2e::mainnet::checkpoint` | Reader | `sync_past_mandatory_checkpoint` |
-| `e2e::mainnet::tip` | Reader | `sync_update`, `generate_checkpoints`, `rpc_get_block_from_cached_state`, `fully_synced_rpc_z_getsubtreesbyindex_snapshot_test` |
-| `e2e::mainnet::tip_lwd` | Reader | `lwd_sync_update`, `lwd_rpc_send_tx`, `lwd_grpc_wallet` |
+| `e2e::mainnet::tip` | Reader | `sync_update`, `generate_checkpoints`, `rpc_get_block_from_cached_state`, `fully_synced_rpc_z_getsubtreesbyindex_snapshot_test`, `has_spending_transaction_ids` |
+| `e2e::mainnet::tip_lwd` | Reader | `lwd_sync_update`, `lwd_rpc_send_tx` |
 
 `e2e::testnet` follows the same pattern.
 
@@ -137,9 +138,7 @@ A fork seeds its tip disks from the public snapshots at snapshots.zfnd.org.
 | `trusted_chain_sync_mainnet_finalized_tip_changes` | Public Mainnet peers | `live::sync`, later `integration` on a local chain | Same |
 | `lwd_integration` | Go lightwalletd, and public peers only for the genesis block | `integration::lightwalletd`, once a local `GenesisPeer` serves genesis | A run with its log-check fix |
 | `fully_synced_rpc_z_getsubtreesbyindex_snapshot_test` | Mainnet chain at the tip, and public peers | `e2e::mainnet::tip` | A run with its snapshot-path fix |
-| `has_spending_transaction_ids` | Mainnet chain at the tip, public peers, and the `indexer` feature | `integration` on a Regtest chain fixture (#12592), built with `indexer` | Whether the fixture covers each spend type |
-
-Until the Regtest fixture lands, `has_spending_transaction_ids` stays in `e2e::mainnet::tip` with an `indexer` build. It is not yet known whether a tip disk built without `indexer` has the data this test reads.
+| `has_spending_transaction_ids` | Mainnet chain at the tip, public peers, and the `indexer` feature | `e2e::mainnet::tip`, built with `indexer` | A scheduled run: the End-to-End Tests workflow doesn't build with `indexer` yet |
 
 ### Required checks
 
@@ -167,7 +166,7 @@ Each step can merge on its own.
 2. Move tests into the four tiers, rename the profiles, and add the coverage check. This replaces PR #12751.
 3. Give each tier its workflow and command. Move the live tests out of `advisory.yml`.
 4. Split `e2e` into builders and readers, with one job and one disk copy per test.
-5. Move tests that only use real chain data to Regtest fixtures, as #12592 lands.
+5. Run the lightwalletd wallet gRPC test on a Regtest fixture, in `integration::lightwalletd`.
 6. Run the disk jobs on Kubernetes with the Actions Runner Controller and volume snapshots, on GKE and on a local cluster.
 7. Let a fork seed its tip disks from snapshots.zfnd.org.
 8. Optionally, rename the `unit-tests` check.
@@ -178,6 +177,7 @@ The shared test helpers stay in `zebrad/tests/common/` instead of the `zebra-tes
 
 ## Revision History
 
+- 2026-12-07. Kept tests that read what a real sync wrote on a chain disk, and moved the lightwalletd wallet gRPC test to a Regtest fixture that runs on every PR.
 - 2026-12-07. Chose runners by whether a test needs a chain disk, and let forks seed tip disks from the public snapshots.
 - 2026-12-06. Replaced the `stateful::` and `e2e::` tiers with tiers named after what a test needs: `unit`, `integration`, `live`, and `e2e`. Split `e2e` into builders and readers, with one disk copy per test. CI jobs now select whole modules, never single tests.
 - 2026-12-02. Removed the lightwalletd and zcashd-compat suite enable flags, and moved the live Mainnet handshake to scheduled advisory CI.
