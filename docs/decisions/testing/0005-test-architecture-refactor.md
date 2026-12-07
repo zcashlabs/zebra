@@ -103,6 +103,8 @@ Modules are grouped by network, then named after the chain disk:
 
 Each `e2e` test runs on its own copy of its starting disk. Separate copies let a runner run the tests in parallel. They also stop one test from seeing another test's changes. Several readers change their disk: for example, `sync_past_mandatory_checkpoint` adds 33,457 blocks, so a second test on the same disk would start from the wrong height.
 
+A reader whose name ends in `sync_update` also saves the disk it synced to the tip. Later runs then start their readers closer to the tip, between the weekly builder runs.
+
 ### How CI selects tests
 
 - **One test binary**, as in the April 2026 decision.
