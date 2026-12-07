@@ -251,11 +251,14 @@ pub trait Rpc {
     ///
     /// # Notes
     ///
-    /// Like zcashd, Zebra accepts either an object with an `addresses` array (and optional
-    /// `chainInfo` flag) or a single transparent address string (with `chainInfo` defaulting to
-    /// `false`), and returns both `balance` and `received` as integer Zatoshis. When `chainInfo`
-    /// is `true`, Zebra also includes the chain tip `hash` and `height` from the same state
-    /// snapshot.
+    /// Like zcashd, Zebra accepts either an object with an `addresses` array or a single
+    /// transparent address string, and returns both `balance` and `received` as integer Zatoshis.
+    ///
+    /// `chainInfo` is a Zebra extension that zcashd doesn't document. It defaults to `false`, so
+    /// zcashd-style requests keep their response shape. When it is `true`, Zebra also includes the
+    /// chain tip `hash` and `height` from the same state snapshot as the balance. If the state has
+    /// no blocks yet, the request fails with a `No blocks in state` error instead of returning
+    /// a balance without chain info.
     ///
     /// The RPC documentation says that the returned object has a string `balance` field, but
     /// zcashd actually [returns an
