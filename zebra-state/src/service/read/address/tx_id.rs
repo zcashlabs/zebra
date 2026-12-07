@@ -666,6 +666,30 @@ mod tests {
         assert!(tx_ids.keys().all(|location| location.height <= Height(2)));
     }
 
+    /// Without a non-finalized chain, a legacy open-ended query must not fail just because
+    /// finalized blocks keep committing during every read, like during checkpoint sync.
+    #[test]
+    fn tip_advancing_on_every_finalized_read_does_not_exhaust_retries() {
+        let _init_guard = zebra_test::init();
+
+        let (mut finalized_state, _non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=2);
+
+        let block_2_hash = mainnet_block(2).hash();
+        let addr = coinbase_output_1_addr(&mainnet_block(1));
+
+        let (result, reads) =
+            read_with_commits_during_finalized_reads(&mut finalized_state, addr, |state, index| {
+                commit_block(state, mainnet_block(3 + index as u32))
+            });
+        let (tx_ids, tip) = result.expect("continuous finalization should not fail the read");
+
+        assert_eq!(reads, 1);
+        assert_eq!(tip, Some((Height(2), block_2_hash)));
+        assert_eq!(tx_ids.len(), 2);
+    }
+
     #[test]
     fn empty_state_returns_none_tip() {
         let _init_guard = zebra_test::init();
