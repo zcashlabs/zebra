@@ -776,6 +776,86 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
+    /// The sampled fork matches the finalized tip when the attempt starts, so the early fork
+    /// check passes, and a rival block is finalized during the finalized read.
+    #[test]
+    fn fork_finalized_during_the_finalized_read_is_retried_with_the_new_chain() {
+        let _init_guard = zebra_test::init();
+
+        let (mut finalized_state, mut non_finalized_state, _genesis) =
+            new_state_with_mainnet_genesis();
+        commit_finalized_mainnet_blocks(&mut finalized_state, 1..=5);
+        let block_6 = mainnet_block(6);
+        let block_7 = mainnet_block(7);
+        non_finalized_state
+            .commit_new_chain(block_6.clone().prepare(), &finalized_state.db)
+            .expect("block 6 commit should succeed");
+        non_finalized_state
+            .commit_block(block_7.clone().prepare(), &finalized_state.db)
+            .expect("block 7 commit should succeed");
+        let original_chain = non_finalized_state
+            .best_chain()
+            .expect("original chain should exist");
+
+        let rival_addr = transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [9; 20]);
+        let rival_6 = make_rival_block(&block_6, rival_addr, None);
+        let rival_6_hash = rival_6.hash();
+        let rival_6_value = u64::from(rival_6.transactions[0].outputs()[1].value);
+        let rival_7 = make_rival_block(&block_7, rival_addr, Some(rival_6_hash));
+        let rival_7_hash = rival_7.hash();
+        let rival_7_value = u64::from(rival_7.transactions[0].outputs()[1].value);
+
+        let mut rival_non_finalized = NonFinalizedState::new(&Mainnet);
+        let db = finalized_state.db.clone();
+        let addresses = HashSet::from([rival_addr]);
+        let rival_chain: std::cell::RefCell<Option<Arc<Chain>>> = Default::default();
+        let mut attempts = 0;
+        let mut reads = 0;
+
+        let ((balance, received), tip) = transparent_balance_with_finalized_read(
+            || {
+                attempts += 1;
+                // The first attempt samples the original fork, then the rival fork is
+                // published and finalized during its finalized read.
+                Some(
+                    rival_chain
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| original_chain.clone()),
+                )
+            },
+            &db,
+            |addresses, start_tip| {
+                let read_index = reads;
+                reads += 1;
+                finalized_transparent_balance_with(&db, start_tip, || {
+                    let balance = db.partial_finalized_transparent_balance(addresses);
+                    if read_index == 0 {
+                        finalized_state
+                            .commit_finalized_direct(
+                                CheckpointVerifiedBlock::from(rival_6.clone()).into(),
+                                None,
+                                "test",
+                            )
+                            .expect("rival block 6 commit should succeed");
+                        rival_non_finalized
+                            .commit_new_chain(rival_7.clone().prepare(), &db)
+                            .expect("rival block 7 commit should succeed");
+                        *rival_chain.borrow_mut() = rival_non_finalized.best_chain().cloned();
+                    }
+                    balance
+                })
+            },
+            &addresses,
+        )
+        .expect("the retry should use the rival chain");
+
+        assert_eq!((attempts, reads), (2, 2));
+        assert_eq!(tip, Some((Height(7), rival_7_hash)));
+        assert_eq!(u64::from(balance), rival_6_value + rival_7_value);
+        assert_eq!(received, rival_6_value + rival_7_value);
+    }
+
     #[test]
     fn parent_hash_mismatch_below_non_finalized_root_is_rejected() {
         let _init_guard = zebra_test::init();
