@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [22.0.0] - 2026-12-08
+
+### Breaking Changes
+
+- Added `transaction::check::sapling_value_balance_non_negative()` and `transaction::check::coinbase_sapling_outputs_empty()`, with the `TransactionError::NegativeSaplingValueBalance` and `TransactionError::CoinbaseHasSaplingOutputs` variants, for the draft [ZIP 219](https://zips.z.cash/zip-0219) rules that close the Sapling pool to new value from NU8.
+
 ## [21.0.0] - 2026-12-07
 
 ### Changed

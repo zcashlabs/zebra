@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [Zebra 7.4.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.4.0) - 2026-12-08
+
+### Added
+
+- Added the draft [ZIP 219](https://zips.z.cash/zip-0219) consensus rules, which close the Sapling pool to new value: from NU8, Zebra rejects transactions with a negative Sapling value balance, and coinbase transactions with Sapling outputs, in blocks and in the mempool.
+
+### Changed
+
+- Changed shielded mining from NU8, which closes the Sapling pool to coinbase outputs under the draft [ZIP 219](https://zips.z.cash/zip-0219): block templates no longer pay the Sapling receiver of `mining.miner_address`. A Unified Address is paid at its Orchard receiver, into the Ironwood pool, or else at its transparent receiver, where `mining.miner_memo` has no effect. On a network with an NU8 activation height, Zebra refuses to start with a Sapling address, or a Unified Address with no Orchard or transparent receiver, even before NU8 activates. Use a Unified Address with an Orchard receiver to keep mining to a shielded address.
+
 ## [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) - 2026-12-07
 
 ### Added

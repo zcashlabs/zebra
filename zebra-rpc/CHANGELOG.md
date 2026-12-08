@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [23.0.0] - 2026-12-08
+
+### Changed
+
+- Changed `TransactionTemplate::new_coinbase()` to skip the Sapling receiver of the miner address from NU8, which the draft [ZIP 219](https://zips.z.cash/zip-0219) closes to coinbase outputs, and to return an error naming ZIP 219 when the address has no other receiver. Added `MinerParams::is_sapling_only()`.
+
 ## [22.0.0] - 2026-12-07
 
 ### Added
