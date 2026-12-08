@@ -47,6 +47,8 @@ use super::{check, BlockRequest, BlockTxVerifier, MempoolRequest, MempoolTxVerif
 #[cfg(test)]
 mod epoch;
 #[cfg(test)]
+pub(crate) mod pq;
+#[cfg(test)]
 mod prop;
 #[cfg(test)]
 mod sigops;
@@ -4679,7 +4681,13 @@ fn build_signed_v4_tx_with_joinsplit_data(
 
     // Compute the sighash
     let sighash = tx
-        .sighash(network_upgrade, HashType::ALL, Arc::new(Vec::new()), None)
+        .sighash(
+            network_upgrade,
+            HashType::ALL,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            None,
+        )
         .expect("sighash computation should succeed");
 
     // Sign the sighash
@@ -4824,7 +4832,13 @@ fn modify_joinsplit_bytes_and_resign(
         .expect("modified transaction should deserialize");
     let nu = NetworkUpgrade::current(network, height);
     let sighash = modified
-        .sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
+        .sighash(
+            nu,
+            HashType::ALL,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            None,
+        )
         .expect("network upgrade should be valid for tx");
     let sig = signing_key.sign(sighash.as_ref());
     let sig_offset = tx_bytes.len() - 64;
@@ -6264,7 +6278,7 @@ fn orchard_item(
     network_upgrade: NetworkUpgrade,
 ) -> crate::primitives::halo2::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), Arc::new(Vec::new()))
         .expect("a mainnet Orchard transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .orchard_bundle()
@@ -6509,7 +6523,7 @@ fn sapling_item(
     network_upgrade: NetworkUpgrade,
 ) -> crate::primitives::sapling::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), Arc::new(Vec::new()))
         .expect("a mainnet Sapling transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .sapling_bundle()
@@ -6771,100 +6785,6 @@ async fn v7_transaction_is_not_supported_yet() {
             "mempool verification at {height:?}"
         );
     }
-}
-
-/// Until Zebra verifies post-quantum transparent spends, the block and mempool verifiers reject a
-/// V7 transaction with a post-quantum output, without penalizing the peer that sent it.
-#[tokio::test]
-async fn v7_transaction_with_a_pq_output_is_not_supported_yet() {
-    use zcash_primitives::transaction::{Authorized, TransactionData};
-    use zcash_protocol::{
-        consensus::BranchId,
-        value::{ZatBalance, Zatoshis},
-    };
-    use zcash_transparent::{
-        address::Script,
-        bundle::{self, pq, OutPoint, TxIn},
-    };
-
-    let _init_guard = zebra_test::init();
-
-    let network = test_networks::with_activations(ConfiguredActivationHeights {
-        nu8: Some(10),
-        ..Default::default()
-    });
-    let height = Height(10);
-    let state: MockService<_, _, _, _> = MockService::build().for_unit_tests();
-
-    // One legacy input that spends 10_000 zatoshis, and one post-quantum output of 9_000.
-    let bundle = bundle::Bundle::from_parts(
-        vec![TxIn::from_parts(
-            OutPoint::new([1; 32], 0),
-            Script(zcash_script::script::Code(vec![])),
-            u32::MAX,
-        )],
-        Vec::new(),
-        bundle::Authorized,
-    )
-    .with_pq(
-        Vec::new(),
-        vec![pq::Output::new(
-            Zatoshis::const_from_u64(9_000),
-            pq::Protocol::Bonsai,
-            pq::Commitment::from_bytes([7; pq::COMMITMENT_BYTES]),
-        )],
-    );
-    let mut bytes = Vec::new();
-    TransactionData::<Authorized>::from_parts_v7_balanced(
-        BranchId::Nu8,
-        0,
-        0.into(),
-        ZatBalance::const_from_i64(1_000),
-        |_| Some(Zatoshis::const_from_u64(10_000)),
-        Zatoshis::ZERO,
-        Some(bundle),
-        None,
-        None,
-        None,
-    )
-    .expect("the transaction balances")
-    .freeze()
-    .expect("a V7 transaction with a post-quantum output is well formed")
-    .write(&mut bytes)
-    .expect("writing to a Vec never fails");
-    let tx: Arc<Transaction> = bytes
-        .zcash_deserialize_into()
-        .expect("a V7 transaction deserializes");
-
-    let block_rsp = BlockTxVerifier::new(&network, state.clone())
-        .oneshot(BlockRequest {
-            transaction_hash: tx.hash(),
-            transaction: tx.clone(),
-            known_utxos: Arc::new(HashMap::new()),
-            height,
-            time: DateTime::<Utc>::MAX_UTC,
-        })
-        .await;
-    assert_eq!(
-        block_rsp.err(),
-        Some(TransactionError::PqTransparentUnsupported)
-    );
-
-    let mempool_rsp = MempoolTxVerifier::new_for_tests(&network, state)
-        .oneshot(MempoolRequest {
-            transaction: tx.into(),
-            height,
-        })
-        .await;
-    assert_eq!(
-        mempool_rsp.err(),
-        Some(TransactionError::PqTransparentUnsupported)
-    );
-
-    assert_eq!(
-        TransactionError::PqTransparentUnsupported.mempool_misbehavior_score(),
-        0
-    );
 }
 
 /// An input with a null prevout hash and an index other than `0xFFFFFFFF` is not a coinbase
