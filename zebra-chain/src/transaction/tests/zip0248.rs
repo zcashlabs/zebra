@@ -1,4 +1,9 @@
 //! ZIP 248 (v7) transactions from zcash/zcash-test-vectors.
+//!
+//! The vectors in `tx` and `invalid` have no post-quantum (PQ) transparent lists, so the
+//! librustzcash revision that Zebra pins rejects every one with a transparent bundle: a V7
+//! transparent bundle always encodes its PQ input and output counts (zcash/zips#1518). The tests
+//! that need any valid V7 transaction use the PQ corpus in `pq` instead.
 
 use std::sync::Arc;
 
@@ -17,10 +22,14 @@ use crate::{
 mod invalid;
 #[allow(dead_code)]
 #[rustfmt::skip]
+mod pq;
+#[allow(dead_code)]
+#[rustfmt::skip]
 mod tx;
 
 /// Checks the bytes, identifiers and every signature hash of each valid v7 vector.
 #[test]
+#[ignore = "the zcash/zcash-test-vectors#150 vectors have no post-quantum transparent lists"]
 fn zip248_valid_vectors() {
     let _init_guard = zebra_test::init();
     let mut failures = Vec::new();
@@ -108,8 +117,60 @@ fn zip248_valid_vectors() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Checks the bytes, identifiers and legacy signature hashes of each post-quantum corpus vector.
+#[test]
+fn zip248_pq_vectors() {
+    let _init_guard = zebra_test::init();
+
+    for test in pq::TEST_VECTORS {
+        let name = test.name;
+        let tx: Transaction = test.tx.zcash_deserialize_into().expect(name);
+        assert_eq!(tx.zcash_serialize_to_vec().expect(name), test.tx, "{name}");
+        assert_eq!(tx.hash().0, test.txid, "{name}");
+        assert_eq!(
+            tx.auth_digest().map(|d| d.0),
+            Some(test.auth_digest),
+            "{name}"
+        );
+        let rules = tx.check_v7_consensus_rules();
+        assert!(rules.is_ok(), "{name}: {rules:?}");
+
+        // Zebra does not give the signature hasher the post-quantum coins that a transaction
+        // spends yet, so it can only hash a transaction without post-quantum inputs.
+        if !test.pq_spent_outputs.is_empty() {
+            continue;
+        }
+        let spent: Vec<_> = test
+            .amounts
+            .iter()
+            .zip(test.script_pubkeys)
+            .map(|(amount, script)| transparent::Output {
+                value: (*amount).try_into().expect("valid amount"),
+                lock_script: transparent::Script::new(script),
+            })
+            .collect();
+        let hasher = SigHasher::new(&tx, NetworkUpgrade::Nu8, Arc::new(spent)).expect(name);
+        let labels: Vec<_> = test
+            .signature_labels
+            .split(';')
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(labels.len(), test.signature_digests.len(), "{name}");
+        for (label, expected) in labels.iter().zip(test.signature_digests) {
+            let index: usize = label
+                .strip_prefix("t ")
+                .and_then(|index| index.parse().ok())
+                .expect("only legacy inputs sign a transaction without post-quantum inputs");
+            let script_code = test.script_pubkeys[index].to_vec();
+            let sighash = hasher.sighash(HashType::ALL, Some((index, script_code)));
+            assert_eq!(sighash.0, *expected, "{name} {label}");
+        }
+    }
+}
+
 /// Checks that each invalid v7 vector fails to parse, or fails the rules that need no chain state.
 #[test]
+#[ignore = "the zcash/zcash-test-vectors#150 vectors have no post-quantum transparent lists"]
 fn zip248_invalid_vectors() {
     let _init_guard = zebra_test::init();
 
@@ -159,12 +220,20 @@ fn v7_map_entries_are_limited() {
 fn v7_unknown_sighash_version_is_rejected() {
     let _init_guard = zebra_test::init();
 
-    let test = invalid::TEST_VECTORS
+    // The `LEGACY` corpus vector ends with its only transparent input's authorizing record:
+    // `sighashInfo` (`01 00`, sighash variant 0), then a one-byte script.
+    let test = pq::TEST_VECTORS
         .iter()
-        .find(|test| test.name == "transparent_undefined_sighash_variant")
+        .find(|test| test.name == "LEGACY")
         .expect("the vector exists");
+    let mut bytes = test.tx.to_vec();
+    let variant = bytes.len() - 3;
+    assert_eq!(bytes[variant - 1..], [0x01, 0x00, 0x01, 0x51]);
+    // Sighash variant 1 is undefined.
+    bytes[variant] = 0x01;
+
     assert!(matches!(
-        test.tx.zcash_deserialize_into::<Transaction>(),
+        bytes.zcash_deserialize_into::<Transaction>(),
         Err(SerializationError::Parse(
             "v7 transaction has an unsupported bundle or sighash version"
         ))
@@ -176,7 +245,7 @@ fn v7_unknown_sighash_version_is_rejected() {
 fn v7_needs_a_nu8_branch_id() {
     let _init_guard = zebra_test::init();
 
-    let mut bytes = tx::TEST_VECTORS[0].tx.to_vec();
+    let mut bytes = pq::TEST_VECTORS[0].tx.to_vec();
     bytes[8..12].copy_from_slice(&0x7719_0ad9_u32.to_le_bytes()); // NU7
     assert!(matches!(
         Transaction::zcash_deserialize(&bytes[..]),
@@ -193,7 +262,7 @@ fn parsed_v7_can_be_serialized() {
     let _init_guard = zebra_test::init();
     let mut parsed = 0;
 
-    for test in tx::TEST_VECTORS {
+    for test in pq::TEST_VECTORS {
         // Change up to 200 bytes of each vector, spread over its length.
         for index in (0..test.tx.len()).step_by(test.tx.len().div_ceil(200)) {
             for change in [0x01, 0x80, 0xff] {
@@ -224,7 +293,7 @@ fn v7_coinbase_in_a_block() {
         .expect("valid block");
     let mut coinbases = 0;
 
-    for test in tx::TEST_VECTORS {
+    for test in pq::TEST_VECTORS {
         let tx: Arc<Transaction> = test.tx.zcash_deserialize_into().expect("valid vector");
         assert_eq!(tx.is_coinbase(), tx.coinbase_bundle().is_some());
         assert_eq!(tx.is_valid_non_coinbase(), !tx.is_coinbase());
@@ -255,7 +324,7 @@ fn v7_coinbase_in_a_block() {
 fn v7_has_no_shared_sighash() {
     let _init_guard = zebra_test::init();
 
-    let tx: Transaction = tx::TEST_VECTORS[0].tx.zcash_deserialize_into().unwrap();
+    let tx: Transaction = pq::TEST_VECTORS[0].tx.zcash_deserialize_into().unwrap();
     assert!(matches!(
         tx.sighash(NetworkUpgrade::Nu8, HashType::ALL, Arc::new(vec![]), None),
         Err(Error::Conversion(error)) if error == "a V7 transaction has no shared shielded sighash"
@@ -267,7 +336,7 @@ fn v7_has_no_shared_sighash() {
 fn truncated_v7_is_an_eof_error() {
     let _init_guard = zebra_test::init();
 
-    let bytes = tx::TEST_VECTORS[0].tx;
+    let bytes = pq::TEST_VECTORS[0].tx;
     for len in 0..bytes.len() {
         assert!(matches!(
             Transaction::zcash_deserialize(&bytes[..len]),

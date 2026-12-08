@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: Updated `zcash_primitives` and `zcash_transparent` to a revision whose V7 transparent bundles carry post-quantum transparent inputs and outputs. A V7 transparent bundle now always encodes its post-quantum input and output counts, so a V7 transaction without them no longer deserializes, and `zcash_transparent::bundle::Bundle` must be built with `Bundle::from_parts`. `Transaction::with_transparent_inputs` and `Transaction::with_transparent_outputs` keep a transaction's post-quantum inputs and outputs.
+time: 2026-12-08T01:00:00.000000000Z

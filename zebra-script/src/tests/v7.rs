@@ -54,18 +54,18 @@ fn network_upgrade(version: TxVersion) -> NetworkUpgrade {
 
 /// Returns a V5 or V7 transaction with one input, which has `unlock_script`, and one output.
 fn spend(version: TxVersion, unlock_script: &[u8]) -> Transaction {
-    let bundle = bundle::Bundle {
-        vin: vec![TxIn::from_parts(
+    let bundle = bundle::Bundle::from_parts(
+        vec![TxIn::from_parts(
             OutPoint::new([0; 32], 0),
             Script(script::Code(unlock_script.to_vec())),
             u32::MAX,
         )],
-        vout: vec![TxOut::new(
+        vec![TxOut::new(
             Zatoshis::const_from_u64(OUTPUT_VALUE),
             Script(script::Code(vec![OP_0])),
         )],
-        authorization: bundle::Authorized,
-    };
+        bundle::Authorized,
+    );
 
     let data: TransactionData<Authorized> = if version == TxVersion::V7 {
         // A V7 transaction states the value that leaves the transparent pool, which is its fee.
