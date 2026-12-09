@@ -1,10 +1,10 @@
 //! Signing post-quantum (PQ) transparent inputs in tests, with Bonsai keys.
 //!
-//! A PQ coin is locked to the SHA-256 commitment of a script, its body. A PQ input spends the
-//! coin with an unlock script that pushes the arguments of the body, then the body itself.
+//! A PQ coin is locked to the personalized BLAKE2b-256 commitment of a script, its body. A PQ
+//! input spends the coin with an unlock script that pushes the arguments of the body, then the
+//! body itself.
 
-use crate::transparent::{PqFormat, PqScheme};
-use sha2::{Digest as _, Sha256};
+use crate::transparent::{pq_commitment, PqFormat, PqScheme};
 
 use crate::{parameters::NetworkKind, transaction::SigHasher, transparent};
 
@@ -62,7 +62,7 @@ impl PqSigningKey {
         transparent::PqLock {
             format: PqFormat::ZERO,
             scheme: PqScheme::BONSAI,
-            commitment: Sha256::digest(self.body()).into(),
+            commitment: pq_commitment(&self.body()),
         }
     }
 

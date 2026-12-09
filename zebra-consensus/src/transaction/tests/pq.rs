@@ -9,7 +9,6 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use sha2::{Digest as _, Sha256};
 use tower::{service_fn, util::BoxCloneService, ServiceExt};
 use zcash_primitives::transaction::{
     zip248::{BundleId, BundleType, BundleVariant, CoinbaseBundle, ValuePoolDeltas},
@@ -128,7 +127,7 @@ pub(crate) fn lock_to(body: &[u8]) -> transparent::PqLock {
     transparent::PqLock {
         format: transparent::PqFormat::ZERO,
         scheme: transparent::PqScheme::BONSAI,
-        commitment: Sha256::digest(body).into(),
+        commitment: transparent::pq_commitment(body),
     }
 }
 

@@ -25,7 +25,8 @@ use crate::{
 
 pub use address::Address;
 pub use pq::{
-    PqFormat, PqInput, PqLock, PqOutput, PqScheme, PQ_COMMITMENT_LEN, PQ_LOOKUP_KEY_BYTES,
+    pq_commitment, PqFormat, PqInput, PqLock, PqOutput, PqScheme, PQ_COMMITMENT_LEN,
+    PQ_COMMITMENT_PERSONALIZATION, PQ_LOOKUP_KEY_BYTES,
 };
 pub use script::Script;
 pub use utxo::{

@@ -10,7 +10,6 @@ mod tests;
 use core::fmt;
 use std::{io, num::NonZeroUsize, sync::Arc};
 
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use zcash_script::{
@@ -358,9 +357,9 @@ impl CachedFfiTransaction {
     /// Verifies that post-quantum (PQ) input `pq_input_index` of the transaction spends the PQ
     /// coin that it refers to ([ZIP 248]).
     ///
-    /// The unlock script of the input pushes arguments, then a body: the script whose SHA-256
-    /// hash is the commitment of the coin. The body runs on the arguments under the PQ script
-    /// rules of `zcash_script`. Its checking opcodes verify Bonsai signatures of
+    /// The unlock script of the input pushes arguments, then a body: the script whose personalized
+    /// BLAKE2b-256 hash is the commitment of the coin. The body runs on the arguments under the PQ
+    /// script rules of `zcash_script`. Its checking opcodes verify Bonsai signatures of
     /// [`SigHasher::pq_signed_message`], for the kind of network given to [`Self::new`].
     ///
     /// Returns [`Error::PqCommitmentMismatch`] if the body does not match the coin,
@@ -562,7 +561,7 @@ fn authenticate_pq_spend<'a>(
         return Err(Error::PqLockUndefined);
     }
     let spend = pq::SpendingInput::scan(unlock_script).map_err(Error::Pq)?;
-    if Sha256::digest(spend.body()).as_slice() != lock.commitment {
+    if transparent::pq_commitment(spend.body()) != lock.commitment {
         return Err(Error::PqCommitmentMismatch);
     }
 

@@ -32,7 +32,7 @@ use zebra_chain::{
     transparent,
 };
 
-use crate::{pq_input_sigop_count, CachedFfiTransaction, Error};
+use crate::{authenticate_pq_input, pq_input_sigop_count, CachedFfiTransaction, Error};
 
 const OP_CHECKSIG: u8 = 0xac;
 
@@ -322,9 +322,15 @@ const OP_EQUALVERIFY: u8 = 0x88;
 const OP_NUMEQUAL: u8 = 0x9c;
 const OP_CHECKLOCKTIMEVERIFY: u8 = 0xb1;
 
-/// Returns the SHA-256 hash of `bytes`: the commitment of a PQ coin to the body `bytes`.
+/// Returns the SHA-256 hash of `bytes` (used for `OP_SHA256` / `OP_HASH256` tests and for
+/// verifying that plain SHA-256 is rejected as a format 0 PQ commitment).
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+/// Returns the format 0 PQ commitment to `body` (personalized BLAKE2b-256).
+fn pq_commitment(body: &[u8]) -> [u8; 32] {
+    transparent::pq_commitment(body)
 }
 
 /// Returns the 10,000-zatoshi coin that a [`pq_only_spend`] spends, locked to `commitment`.
@@ -423,7 +429,7 @@ fn eval_raw(
 fn eval(arguments: &[Vec<u8>], body: &[u8]) -> Result<(), Error> {
     eval_raw(
         &input_script(arguments, body),
-        sha256(body),
+        pq_commitment(body),
         LockTime::unlocked(),
         u32::MAX,
     )
@@ -474,7 +480,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         ("OP_CHECKPQSIGVERIFY", &verify_body),
         ("OP_CHECKPQSIGADD", &add_body),
     ] {
-        let commitment = sha256(body);
+        let commitment = pq_commitment(body);
         let sign = |key: &PqSigningKey, network: NetworkKind| sign_for(key, commitment, network);
         let eval_signature = |signature: Vec<u8>| {
             eval_raw(
@@ -552,22 +558,27 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         assert!(is_pq_error(&result), "a {len}-byte key: {result:?}");
     }
 
-    // The commitment is the SHA-256 hash of the body alone.
-    let commitment = sha256(&checksig_body);
+    // The commitment is the personalized BLAKE2b-256 hash of the body alone.
+    let commitment = pq_commitment(&checksig_body);
     let unlock_script = input_script(
         &[sign_for(&KEY1, commitment, NetworkKind::Regtest)],
         &checksig_body,
     );
     let mut flipped = commitment;
     flipped[0] ^= 0x01;
-    let length_prefixed = sha256(
+    let length_prefixed = pq_commitment(
         &[
             &[u8::try_from(checksig_body.len()).expect("a short body")][..],
             &checksig_body,
         ]
         .concat(),
     );
-    for other in [flipped, length_prefixed, sha256(&commitment)] {
+    for other in [
+        flipped,
+        length_prefixed,
+        pq_commitment(&commitment),
+        sha256(&checksig_body),
+    ] {
         assert_eq!(
             eval_raw(&unlock_script, other, LockTime::unlocked(), u32::MAX),
             Err(Error::PqCommitmentMismatch),
@@ -591,7 +602,7 @@ fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
         (&[0xff, 0xff, 0xff, 0x7f], &[0x00, 0x00, 0x00, 0x80, 0x00]),
     ] {
         let body = adds_to(sum);
-        let signature = sign_for(&KEY1, sha256(&body), NetworkKind::Regtest);
+        let signature = sign_for(&KEY1, pq_commitment(&body), NetworkKind::Regtest);
         assert_eq!(
             eval(&[signature, count.to_vec()], &body),
             Ok(()),
@@ -613,7 +624,7 @@ fn pq_script_limits_and_opcode_conformance_through_is_valid_pq() {
     let _init_guard = zebra_test::init();
 
     // An input script must reveal a body. An empty body leaves its argument on the stack.
-    let result = eval_raw(&[], sha256(&[]), LockTime::unlocked(), u32::MAX);
+    let result = eval_raw(&[], pq_commitment(&[]), LockTime::unlocked(), u32::MAX);
     assert!(is_pq_error(&result), "{result:?}");
     assert_eq!(eval(&[vec![1]], &[]), Ok(()));
     assert!(is_pq_error(&eval(&[], &[])));
@@ -621,7 +632,7 @@ fn pq_script_limits_and_opcode_conformance_through_is_valid_pq() {
     // An input script holds only minimal, complete pushes.
     let drop_body = [OP_DROP, OP_1];
     let drop_push = minimal_push(&drop_body);
-    let drop_commitment = sha256(&drop_body);
+    let drop_commitment = pq_commitment(&drop_body);
     for bad_prefix in [
         vec![OP_DROP],
         // `OP_1` pushes 1.
@@ -783,8 +794,14 @@ fn pq_script_limits_and_opcode_conformance_through_is_valid_pq() {
     ]
     .concat();
     let unlock_script = input_script(&[], &after_50);
-    let eval_after_50 =
-        |lock_time, sequence| eval_raw(&unlock_script, sha256(&after_50), lock_time, sequence);
+    let eval_after_50 = |lock_time, sequence| {
+        eval_raw(
+            &unlock_script,
+            pq_commitment(&after_50),
+            lock_time,
+            sequence,
+        )
+    };
     assert_eq!(eval_after_50(LockTime::Height(Height(50)), 0), Ok(()));
     for (lock_time, sequence) in [
         (LockTime::Height(Height(49)), 0),
@@ -817,7 +834,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
         vec![OP_CHECKPQSIG, OP_NIP],
     ]
     .concat();
-    let commitment = sha256(&copies_signature);
+    let commitment = pq_commitment(&copies_signature);
     let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
     let unpadded = input_script(&[vec![], signature.clone()], &copies_signature).len();
     for (len, valid) in [(15_623, false), (15_624, true)] {
@@ -838,7 +855,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
             body.push(OP_CHECKPQSIGVERIFY);
         }
         body.push(OP_1);
-        let commitment = sha256(&body);
+        let commitment = pq_commitment(&body);
         let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
         let unlock_script = input_script(&vec![signature; checks], &body);
         let result = eval_raw(&unlock_script, commitment, LockTime::unlocked(), u32::MAX);
@@ -857,7 +874,7 @@ fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
         threshold.push(OP_CHECKPQSIGADD);
     }
     threshold.extend([OP_2, OP_NUMEQUAL]);
-    let commitment = sha256(&threshold);
+    let commitment = pq_commitment(&threshold);
     let signatures = keys.map(|key| sign_for(key, commitment, NetworkKind::Regtest));
     for signers in 0u8..8 {
         // The first key checks the top argument, so the arguments are in reverse key order.
@@ -912,7 +929,7 @@ fn pq_input_script_size_boundary_at_pinned_common_limit() {
 
         let result = eval_raw(
             &unlock_script,
-            sha256(&body),
+            pq_commitment(&body),
             LockTime::unlocked(),
             u32::MAX,
         );
@@ -947,7 +964,10 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
         unlock_script: pq_unlock_script(&[&signature, &signature], &body),
     };
 
-    assert_eq!(pq_input_sigop_count(&input, &bonsai_coin(sha256(&body))), 2);
+    assert_eq!(
+        pq_input_sigop_count(&input, &bonsai_coin(pq_commitment(&body))),
+        2
+    );
     assert_eq!(pq_input_sigop_count(&input, &bonsai_coin([0; 32])), 0);
 }
 
@@ -966,7 +986,7 @@ fn a_copied_signature_pays_for_one_check() {
         vec![OP_CHECKPQSIG],
     ]
     .concat();
-    let commitment = sha256(&body);
+    let commitment = pq_commitment(&body);
     let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
     let unlock_script = input_script(&[signature], &body);
     assert_eq!(unlock_script.len(), 7_902);
@@ -1001,7 +1021,7 @@ fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
         body.push(OP_CHECKPQSIGADD);
     }
     body.extend([OP_2, OP_NUMEQUAL]);
-    let commitment = sha256(&body);
+    let commitment = pq_commitment(&body);
     let signature = sign_for(&KEY1, commitment, NetworkKind::Regtest);
     // Nineteen empty arguments, then the signatures that the first two checks take.
     let mut arguments = vec![Vec::new(); 19];
@@ -1109,4 +1129,105 @@ fn a_pq_body_refuses_the_160_bit_hashes_and_keeps_sha256() {
             "{opcode:#x}: {not_executed:?}"
         );
     }
+}
+
+/// Real Zakura NU8 gen-2 PQ spend (`Nu8PowTestnet2`, block 4,718,343) against its funding output.
+///
+/// The funding output commits to the spend's revealed body with personalized BLAKE2b-256
+/// (`ZcashIP273Script`). Authentication must pass with BLAKE2b-256 and fail if the output
+/// carries a legacy SHA-256 commitment instead. Full signature verification must also pass on
+/// Testnet.
+#[test]
+fn zakura_gen2_real_pq_spend_authenticates_and_verifies() {
+    let _init_guard = zebra_test::init();
+
+    let funding_hex = include_str!(
+        "vectors/funding-6dead93fac1e49a9579f039dc734799b91a8df4330b531994b25d77cab7fe2da.hex"
+    )
+    .trim();
+    let spend_hex = include_str!(
+        "vectors/spend-2b2332acdcd82e59429723e60730de84f94463d3d630110c8afb623cc018bcda.hex"
+    )
+    .trim();
+
+    let funding: Transaction = hex::decode(funding_hex)
+        .expect("valid funding hex")
+        .zcash_deserialize_into()
+        .expect("funding tx deserializes");
+    let spend: Transaction = hex::decode(spend_hex)
+        .expect("valid spend hex")
+        .zcash_deserialize_into()
+        .expect("spend tx deserializes");
+
+    assert_eq!(
+        funding.hash().to_string(),
+        "6dead93fac1e49a9579f039dc734799b91a8df4330b531994b25d77cab7fe2da"
+    );
+    assert_eq!(
+        spend.hash().to_string(),
+        "2b2332acdcd82e59429723e60730de84f94463d3d630110c8afb623cc018bcda"
+    );
+
+    // Output index 1 is the first PQ output (after 1 legacy output).
+    assert_eq!(funding.outputs().len(), 1);
+    let funding_pq_outputs = funding.pq_outputs();
+    assert_eq!(funding_pq_outputs.len(), 1);
+    let coin = funding_pq_outputs[0];
+    assert_eq!(u64::from(coin.value()), 20_000_000);
+    assert_eq!(coin.lock.format, transparent::PqFormat::ZERO);
+    assert_eq!(coin.lock.scheme, transparent::PqScheme::BONSAI);
+    assert_eq!(
+        hex::encode(coin.lock.commitment),
+        "ff8e5f9ba33adb9609ffc2b2c0a4ab4cf5c98136961e3aa5a83413700f8ee318"
+    );
+
+    let spend_pq_inputs = spend.pq_inputs();
+    assert_eq!(spend_pq_inputs.len(), 1);
+    let pq_input = &spend_pq_inputs[0];
+    assert_eq!(pq_input.outpoint.hash, funding.hash());
+    assert_eq!(pq_input.outpoint.index, 1);
+
+    // Check that the body extracted from the spend hashes to the funding output's commitment
+    // under personalized BLAKE2b-256, and does NOT match SHA-256.
+    let scanned = pq::SpendingInput::scan(pq_input.unlock_script.as_raw_bytes())
+        .expect("gen-2 spend unlock script scans");
+    let computed_blake2b = pq_commitment(scanned.body());
+    let computed_sha256 = sha256(scanned.body());
+    assert_eq!(computed_blake2b, coin.lock.commitment);
+    assert_ne!(computed_sha256, coin.lock.commitment);
+
+    // Authenticate against the real BLAKE2b-256 funding output: must pass.
+    assert_eq!(authenticate_pq_input(pq_input, &coin), Ok(()));
+
+    // Authenticate against a SHA-256 commitment of the same body: must fail.
+    let mut sha256_coin = coin;
+    sha256_coin.lock.commitment = computed_sha256;
+    assert_eq!(
+        authenticate_pq_input(pq_input, &sha256_coin),
+        Err(Error::PqCommitmentMismatch)
+    );
+
+    // Full PQ signature verification on Testnet (configured Testnet with NU8).
+    let testnet = zebra_chain::parameters::testnet::Parameters::build()
+        .with_slow_start_interval(Height(0))
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu8: Some(1),
+            ..Default::default()
+        })
+        .expect("valid activation heights")
+        .clear_funding_streams()
+        .to_network()
+        .expect("valid configured testnet");
+    assert_eq!(testnet.kind(), NetworkKind::Testnet);
+    assert!(spend.inputs().is_empty());
+
+    let cached = CachedFfiTransaction::new(
+        Arc::new(spend),
+        Arc::new(Vec::new()),
+        Arc::new(vec![coin]),
+        &testnet,
+        NetworkUpgrade::Nu8,
+    )
+    .expect("spend transaction constructs CachedFfiTransaction");
+    assert_eq!(cached.is_valid_pq(0), Ok(()));
 }

@@ -18,6 +18,23 @@ use zcash_transparent::bundle::pq;
 /// The length of a PQ output's commitment.
 pub const PQ_COMMITMENT_LEN: usize = pq::COMMITMENT_BYTES;
 
+/// The `BLAKE2b` personalization of a format 0 PQ commitment ([ZIP 273]).
+///
+/// [ZIP 273]: https://github.com/zcash/zips/pull/1518
+pub const PQ_COMMITMENT_PERSONALIZATION: &[u8; 16] = b"ZcashIP273Script";
+
+/// Returns the format 0 PQ commitment to `body`: `BLAKE2b-256` over the exact `body` bytes,
+/// personalized with [`PQ_COMMITMENT_PERSONALIZATION`].
+pub fn pq_commitment(body: &[u8]) -> [u8; PQ_COMMITMENT_LEN] {
+    blake2b_simd::Params::new()
+        .hash_length(PQ_COMMITMENT_LEN)
+        .personal(PQ_COMMITMENT_PERSONALIZATION)
+        .hash(body)
+        .as_bytes()
+        .try_into()
+        .expect("the hash length is PQ_COMMITMENT_LEN")
+}
+
 /// The library's PQ output type.
 pub(crate) type PqTxOut<V> = pq::Output<V>;
 /// The library's PQ input type.
@@ -29,7 +46,7 @@ pub(crate) type PqTxIn<A> = pq::Input<A>;
 pub struct PqFormat(u8);
 
 impl PqFormat {
-    /// Format 0: a SHA-256 commitment to the spending script.
+    /// Format 0: a personalized BLAKE2b-256 commitment to the spending script.
     pub const ZERO: PqFormat = PqFormat(pq::SHA256_FORMAT);
 
     /// Returns the format with this byte.
@@ -294,5 +311,21 @@ mod tests {
         };
         let library = PqTxIn::from(&input);
         assert_eq!(PqInput::from(&library), input);
+    }
+
+    #[test]
+    fn pq_commitment_matches_zip273_blake2b_vector() {
+        // Known-answer vector for body `[0x51]` (`OP_1`) from zakura-core/common#862.
+        let body = [0x51];
+        let commitment = pq_commitment(&body);
+        assert_eq!(
+            hex::encode(commitment),
+            "eeaeb30a2619a4cd19ad1a56f558fbde141e37dce05ca6bac3606ea68545f552"
+        );
+
+        let unpersonalized = blake2b_simd::Params::new()
+            .hash_length(PQ_COMMITMENT_LEN)
+            .hash(&body);
+        assert_ne!(commitment.as_slice(), unpersonalized.as_bytes());
     }
 }
